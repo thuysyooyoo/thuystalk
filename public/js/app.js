@@ -4448,12 +4448,19 @@
             </div>
           </div>
           <div id="docCheckConsentBanner" class="doccheck-banner consent" style="display:none;">
-            <div>
-              <strong>Cập nhật chính sách bảo mật (Điều 6):</strong> Cho phép AI xử lý tệp chứng từ tạm thời trên Google Cloud / NotebookLM (tự động xóa sau tối đa 7 ngày, không gửi thư khi bạn chưa bấm gửi).
+            <div style="width:100%;">
+              <strong>Điều 6 Chính sách bảo mật — Kiểm tra bộ chứng từ bằng AI (khi bạn đã đăng nhập):</strong>
+              <ul style="margin:4px 0 4px 16px; padding:0; font-size:0.68rem; line-height:1.38;">
+                <li>Chứng từ bạn gửi ở mục "Kiểm tra chứng từ" trong khung AI hỏi đáp (có thể có tên, địa chỉ, chữ ký và số liệu kinh doanh) được gửi lên Google NotebookLM, trong tài khoản Google của Thúy, để AI đọc và nhận xét. Máy chủ của Google có thể đặt ở nước ngoài.</li>
+                <li>Tệp được giữ tối đa 7 ngày rồi tự xóa; câu hỏi và nhận xét của AI về chứng từ của bạn cũng được xóa trong thời hạn này. Lịch sử trao đổi chỉ hiện đến khi bạn tải lại trang. Bạn có thể yêu cầu xóa sớm qua email hoặc Zalo ở mục 5.</li>
+                <li>Chỉ tải lên chứng từ bạn có quyền chia sẻ.</li>
+                <li>Khi chưa đăng nhập, tệp chỉ được máy chủ của Thúy đọc trong bộ nhớ và không gửi lên AI.</li>
+              </ul>
             </div>
             <div class="doccheck-banner-actions">
               <button type="button" id="docCheckConsentAgreeBtn" class="doccheck-mini-btn primary">Đồng ý</button>
               <button type="button" id="docCheckConsentDeferBtn" class="doccheck-mini-btn secondary">Để sau, chỉ kiểm bằng máy</button>
+              <button type="button" id="docCheckViewSec6Btn" class="doccheck-mini-btn secondary">Xem mục 6</button>
             </div>
           </div>
           <div id="docCheckAiReadyBanner" class="doccheck-banner ai-ready" style="display:none;">
@@ -4549,6 +4556,7 @@
     const docCheckConsentBanner = document.getElementById("docCheckConsentBanner");
     const docCheckConsentAgreeBtn = document.getElementById("docCheckConsentAgreeBtn");
     const docCheckConsentDeferBtn = document.getElementById("docCheckConsentDeferBtn");
+    const docCheckViewSec6Btn = document.getElementById("docCheckViewSec6Btn");
     const docCheckAiReadyBanner = document.getElementById("docCheckAiReadyBanner");
     const docCheckRunAiBtn = document.getElementById("docCheckRunAiBtn");
     const docCheckNewSessionBtn = document.getElementById("docCheckNewSessionBtn");
@@ -5466,6 +5474,11 @@
         docCheckState.lastMode = "machine";
         renderDocCheckTopState();
         showToast("Giữ chế độ kiểm tra bằng máy cho phiên này.");
+      });
+    }
+    if (docCheckViewSec6Btn) {
+      docCheckViewSec6Btn.addEventListener("click", () => {
+        openPrivacyPolicyModal(true);
       });
     }
     if (docCheckRunAiBtn) {
@@ -7939,7 +7952,7 @@
               <div><strong>Hotline / Zalo hỗ trợ:</strong> <a href="https://zalo.me/84767648862" target="_blank" style="color:#047857; font-weight:700;">0767.648.862</a></div>
             </div>
 
-            <h4 style="color:#064E3B; margin:16px 0 6px; font-size:0.95rem; font-weight:800;">6. Kiểm tra bộ chứng từ bằng AI (khi bạn đã đăng nhập)</h4>
+            <h4 id="privacyPolicySection6" style="color:#064E3B; margin:16px 0 6px; font-size:0.95rem; font-weight:800;">6. Kiểm tra bộ chứng từ bằng AI (khi bạn đã đăng nhập)</h4>
             <ul style="margin:0 0 14px 20px; padding:0; color:#334155;">
               <li>Chứng từ bạn gửi ở mục "Kiểm tra chứng từ" trong khung AI hỏi đáp (có thể có tên, địa chỉ, chữ ký và số liệu kinh doanh) được gửi lên Google NotebookLM, trong tài khoản Google của Thúy, để AI đọc và nhận xét. Máy chủ của Google có thể đặt ở nước ngoài.</li>
               <li>Tệp được giữ tối đa 7 ngày rồi tự xóa; câu hỏi và nhận xét của AI về chứng từ của bạn cũng được xóa trong thời hạn này. Lịch sử trao đổi chỉ hiện đến khi bạn tải lại trang. Bạn có thể yêu cầu xóa sớm qua email hoặc Zalo ở mục 5.</li>
@@ -8043,10 +8056,18 @@
     div.classList.add("open");
   }
 
-  function openPrivacyPolicyModal() {
+  function openPrivacyPolicyModal(scrollToSection6 = false) {
     ensureGlobalModals();
     const div = document.getElementById("privacyPolicyModal");
-    if (div) div.classList.add("open");
+    if (div) {
+      div.classList.add("open");
+      if (scrollToSection6) {
+        const sec6 = document.getElementById("privacyPolicySection6");
+        if (sec6 && typeof sec6.scrollIntoView === "function") {
+          window.setTimeout(() => sec6.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+        }
+      }
+    }
   }
 
   let pendingAuthSuccessCallback = null;
