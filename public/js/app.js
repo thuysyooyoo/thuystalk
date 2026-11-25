@@ -8,6 +8,23 @@
 
   const SITE_URL = "https://thuystalk.web.app";
 
+  // R3-13: Automatically inject noindex meta when hosted on preview github.io
+  (function applyGithubPreviewNoindex() {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    if (/\.github\.io$/i.test(window.location.hostname || "")) {
+      const inject = () => {
+        if (document.head && !document.head.querySelector('meta[name="robots"][content*="noindex" i]')) {
+          const meta = document.createElement("meta");
+          meta.name = "robots";
+          meta.content = "noindex";
+          document.head.appendChild(meta);
+        }
+      };
+      if (document.head) inject();
+      else document.addEventListener("DOMContentLoaded", inject);
+    }
+  })();
+
   const STORAGE_KEYS = {
     LANG: "thuystalk_lang_v3",
     MEDIA: "thuystalk_custom_media_v3",
@@ -3831,9 +3848,19 @@
       showToast("Vui lòng nhập câu hỏi cần tra cứu.");
       return;
     }
+    if (q.length > 600) {
+      showToast("Câu hỏi tra cứu tối đa 600 ký tự.");
+      inp.focus();
+      return;
+    }
 
     appendChatMessage("user", q);
     inp.value = "";
+    const nbCounter = document.getElementById("notebookCharCounter");
+    if (nbCounter) {
+      nbCounter.textContent = "0 / 600 ký tự";
+      nbCounter.classList.remove("over");
+    }
     if (typeof inp.__resetTextareaHeight === "function") inp.__resetTextareaHeight();
 
     const route = detectNotebookRoute(q);
@@ -4476,7 +4503,10 @@
           </div>
           <div class="ai-popup-input-hint" id="popupInputHintRow" style="display:none;">
             <span id="popupInputHintLeft"></span>
-            <span id="popupInputHintRight" style="font-weight:700; color:var(--jade-800);"></span>
+            <span style="display:inline-flex; align-items:center; gap:8px;">
+              <span id="popupInputCharCounter" class="ai-popup-char-counter">0 / 600</span>
+              <span id="popupInputHintRight" style="font-weight:700; color:var(--jade-800);"></span>
+            </span>
           </div>
         </div>
         <div class="ai-popup-disclaimer" id="aiPopupDisclaimer"></div>
@@ -5031,6 +5061,7 @@
       ].filter(Boolean).join("\n");
       appendDocCheckBubble("user", `<p class="ai-chat-p">${escapeHtml(userSummary).replace(/\n/g, "<br />")}</p>`);
       popupInp.value = "";
+      updatePopupCharCounter();
       if (typeof popupInp.__resetTextareaHeight === "function") popupInp.__resetTextareaHeight();
 
       try {
@@ -5126,6 +5157,15 @@
       }
     };
 
+    const updatePopupCharCounter = () => {
+      const counterEl = document.getElementById("popupInputCharCounter");
+      if (!counterEl) return;
+      const limit = isDocCheckSelected() ? DOCCHECK_MAX_NOTES : 600;
+      const len = (popupInp && popupInp.value ? popupInp.value : "").length;
+      counterEl.textContent = `${len} / ${limit}`;
+      counterEl.classList.toggle("over", len >= limit);
+    };
+
     const syncInputLockUi = () => {
       const isEn = state.lang === "en";
       const meta = FLOATING_VAULT_META.find((v) => v.routeId === selectedRouteId);
@@ -5181,16 +5221,17 @@
             hintRight.style.color = "var(--jade-800)";
           }
         } else {
-          popupInp.removeAttribute("maxlength");
+          popupInp.setAttribute("maxlength", "600");
           popupInp.placeholder = isEn
-            ? `Step 2: Enter or paste a detailed question into ${shortLabel}...`
-            : `Bước 2: Nhập câu hỏi vào ${shortLabel} (có thể dán đoạn văn dài)...`;
+            ? `Step 2: Enter question in ${shortLabel} (max 600 chars)...`
+            : `Bước 2: Nhập câu hỏi vào ${shortLabel} (tối đa 600 ký tự)...`;
           if (hintRight) {
             hintRight.textContent = isEn ? `${shortLabel} · Ready` : `${shortLabel} · Sẵn sàng`;
             hintRight.style.color = "var(--jade-800)";
           }
         }
       }
+      updatePopupCharCounter();
       if (isDocE) renderDocCheckTopState();
     };
 
@@ -5207,7 +5248,7 @@
         : (isEn ? "STEP 2 · ENTER YOUR QUESTION" : "BƯỚC 2 · NHẬP CÂU HỎI ĐÚNG KHO ĐÃ CHỌN"));
       setText("popupInputHintLeft", isDocE
         ? (isEn ? "PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · max 5 MB/file" : "Hỗ trợ PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · ≤ 5 MB/tệp")
-        : (isEn ? "Supports multi-line paste · Shift+Enter for new line" : "Hỗ trợ dán đoạn văn dài · Shift+Enter xuống dòng"));
+        : (isEn ? "Max 600 characters · Shift+Enter for new line" : "Tối đa 600 ký tự · Shift+Enter xuống dòng"));
       setText(
         "popupWelcomeText",
         isEn
@@ -5297,10 +5338,16 @@
         popupInp.focus();
         return;
       }
+      if (q.length > 600) {
+        showToast(state.lang === "en" ? "Question exceeds 600 characters." : "Câu hỏi tối đa 600 ký tự.");
+        popupInp.focus();
+        return;
+      }
       appendChatMessage("user", q, null, null, { chatBoxId: "popupChatMessages" });
       popupInp.value = "";
+      updatePopupCharCounter();
       if (typeof popupInp.__resetTextareaHeight === "function") popupInp.__resetTextareaHeight();
-      await runWithGuestQuotaAndExecute(q, true, route, "popupChatMessages");
+      await runWithGuestQuotaAndExecute(q, false, route, "popupChatMessages");
     };
 
     const openAiChatPopup = (preselectRouteId = null) => {
@@ -5519,6 +5566,7 @@
     popupInp.addEventListener("click", () => {
       if (!selectedRouteId) flashVaultRequirement();
     });
+    popupInp.addEventListener("input", updatePopupCharCounter);
     popupInp.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
@@ -11472,13 +11520,23 @@
 
     const nbInput = document.getElementById("notebookQueryInput");
     if (nbInput) {
+      nbInput.setAttribute("maxlength", "600");
+      const updateNbCounter = () => {
+        const nbCounter = document.getElementById("notebookCharCounter");
+        if (!nbCounter) return;
+        const len = (nbInput.value || "").length;
+        nbCounter.textContent = `${len} / 600 ký tự`;
+        nbCounter.classList.toggle("over", len >= 600);
+      };
       bindAutoExpandTextarea(nbInput, 148, 44);
+      nbInput.addEventListener("input", updateNbCounter);
       nbInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           handleNotebookSearch(true);
         }
       });
+      updateNbCounter();
     }
 
     // Execute ?q=... query ONCE on tra-cuu.html (cache -> local KB -> quota AI), then clear URL search param

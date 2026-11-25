@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
@@ -13,7 +13,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
 
   <!-- Main Stylesheet -->
-  <link rel="stylesheet" href="styles/main.css?v=20261117b" />
+  <link rel="stylesheet" href="styles/main.css?v=20261125a" />
 </head>
 <body data-page="lookup">
 
@@ -73,6 +73,7 @@
             id="notebookQueryInput"
             class="notebook-query-input"
             rows="1"
+            maxlength="600"
             placeholder="Nhập câu hỏi tra cứu (VD: HS code máy giặt? Quyết định 31/2026 cấm chuyển cửa khẩu hàng nào?)"
             autocomplete="off"
           ></textarea>
@@ -80,6 +81,7 @@
             Phân tích chuyên sâu AI
           </button>
         </form>
+        <div id="notebookCharCounter" style="font-size:0.72rem; color:var(--ink-500); text-align:right; margin-top:4px;">0 / 600 ký tự</div>
 
         <!-- 4 Compact 1-Tap Topic Chips -->
         <div class="notebook-routing-pills notebook-routing-chips" id="notebookRoutingPills"></div>
@@ -160,9 +162,9 @@
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
-  <script src="js/firebase-config.js?v=20261117b"></script>
-  <script src="js/data.js?v=20261117b"></script>
-  <script src="js/vendor/purify.min.js?v=20261117b"></script>
-  <script src="js/app.js?v=20261117b"></script>
+  <script src="js/firebase-config.js?v=20261125a"></script>
+  <script src="js/data.js?v=20261125a"></script>
+  <script src="js/vendor/purify.min.js?v=20261125a"></script>
+  <script src="js/app.js?v=20261125a"></script>
 </body>
 </html>
