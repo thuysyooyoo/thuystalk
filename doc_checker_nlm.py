@@ -641,7 +641,11 @@ def delete_chat_history_subprocess(
     python_exe: str | None = None,
     proc_runner: Callable[..., Any] = subprocess.run,
 ) -> bool:
-    """Xóa phiên chat trên NotebookLM sau mỗi câu (R5-04)."""
+    """
+    Xóa phiên chat trên NotebookLM sau mỗi câu (R5-04).
+    Nếu `delete_chat_history` báo lỗi (ví dụ RPC code 3 INVALID_ARGUMENT do `--new-conversation` không lưu),
+    kiểm lại `get_conversation_turns`: 0 lượt -> `OK_NOT_STORED` (coi như thành công); còn lượt -> `STORED_NOT_DELETED` (cảnh báo).
+    """
     if not notebook_id or not conversation_id:
         return False
     py_path = python_exe or find_uv_nlm_python()
@@ -649,11 +653,25 @@ def delete_chat_history_subprocess(
         logger.warning("Khong tim thay Python cua notebooklm-mcp-cli de xoa phien chat.")
         return False
     snippet = (
-        "import sys; "
+        "import re, sys; "
         "from notebooklm_tools.cli.utils import get_client; "
+        "nb, conv = sys.argv[1], sys.argv[2]; "
         "c = get_client(); "
-        "res = c.delete_chat_history(sys.argv[1], sys.argv[2]); "
-        "print('OK' if res else 'FALSE')"
+        "err_code = ''; "
+        "try:\n"
+        "    res = c.delete_chat_history(nb, conv)\n"
+        "    if res:\n"
+        "        print('OK')\n"
+        "        sys.exit(0)\n"
+        "except Exception as exc:\n"
+        "    msg = str(exc)\n"
+        "    m_num = re.search(r'(?:code\\s*[:=]?\\s*\\(?\\s*([0-9]+))', msg, re.I)\n"
+        "    m_sym = re.search(r'\\b(INVALID_ARGUMENT|NOT_FOUND|PERMISSION_DENIED|UNAUTHENTICATED|RESOURCE_EXHAUSTED|UNAVAILABLE)\\b', msg)\n"
+        "    err_code = ','.join(p for p in [m_num.group(1) if m_num else '', m_sym.group(1) if m_sym else ''] if p) or type(exc).__name__\n"
+        "turns = c.get_conversation_turns(nb, conv)\n"
+        "if err_code:\n"
+        "    print('RPC_CODE:' + err_code)\n"
+        "print('STORED_NOT_DELETED' if (turns and len(turns) > 0) else 'OK_NOT_STORED')"
     )
     try:
         proc = proc_runner(
@@ -667,11 +685,19 @@ def delete_chat_history_subprocess(
             timeout=20.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        stdout_clean = (proc.stdout or "").strip()
-        last_line = stdout_clean.splitlines()[-1].strip() if stdout_clean else ""
-        if proc.returncode == 0 and last_line == "OK":
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        last_line = lines[-1] if lines else ""
+        rpc_line = next((ln[9:].strip() for ln in lines if ln.startswith("RPC_CODE:")), "")
+        if proc.returncode == 0 and last_line in ("OK", "OK_NOT_STORED"):
+            if last_line == "OK_NOT_STORED":
+                logger.info("Phien chat khong luu tren may chu (OK_NOT_STORED, rpc=%s).", rpc_line or "none")
             return True
-        logger.warning("Xoa lich su chat khong thanh cong (rc=%s, out=%s)", proc.returncode, last_line[:40])
+        logger.warning(
+            "Xoa lich su chat khong thanh cong (rc=%s, out=%s, rpc=%s)",
+            proc.returncode,
+            last_line[:40],
+            rpc_line[:40] or "none",
+        )
         return False
     except Exception as exc:
         logger.warning("Xoa lich su chat that bai (%s)", type(exc).__name__)

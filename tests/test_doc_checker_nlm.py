@@ -343,7 +343,7 @@ class TestDocCheckerNlm(unittest.TestCase):
                 self.assertEqual(deleted_chats, [(scenario, NB_UUID, expected_cid)])
 
     def test_delete_chat_history_requires_ok_stdout(self):
-        """A6: rc=0 nhưng stdout FALSE phải trả False và ghi cảnh báo."""
+        """A6 + B1: xử lý OK, OK_NOT_STORED (0 lượt) và STORED_NOT_DELETED (còn lượt) kèm mã RPC."""
         res_false = nlm_mod.delete_chat_history_subprocess(
             NB_UUID,
             "CONV_1",
@@ -351,6 +351,20 @@ class TestDocCheckerNlm(unittest.TestCase):
             proc_runner=lambda *a, **k: mock.Mock(returncode=0, stdout="FALSE\n", stderr=""),
         )
         self.assertFalse(res_false)
+        res_stored = nlm_mod.delete_chat_history_subprocess(
+            NB_UUID,
+            "CONV_1",
+            python_exe="python",
+            proc_runner=lambda *a, **k: mock.Mock(returncode=0, stdout="RPC_CODE:7,PERMISSION_DENIED\nSTORED_NOT_DELETED\n", stderr=""),
+        )
+        self.assertFalse(res_stored)
+        res_not_stored = nlm_mod.delete_chat_history_subprocess(
+            NB_UUID,
+            "CONV_1",
+            python_exe="python",
+            proc_runner=lambda *a, **k: mock.Mock(returncode=0, stdout="RPC_CODE:3,INVALID_ARGUMENT\nOK_NOT_STORED\n", stderr=""),
+        )
+        self.assertTrue(res_not_stored)
         res_ok = nlm_mod.delete_chat_history_subprocess(
             NB_UUID,
             "CONV_1",
