@@ -1,0 +1,308 @@
+# -*- coding: utf-8 -*-
+"""Test tích hợp HTTP cục bộ cho các endpoint Card 04 (D-01, R4-01, R4-17, R6-03, R6-04, R6-06, R6-13, R6-14)."""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import io
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import server_thuystalk as srv  # noqa: E402
+
+
+def _make_tiny_png() -> bytes:
+    from PIL import Image  # type: ignore
+
+    img = Image.new("RGB", (4, 4), color=(10, 20, 30))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class TestDocCheckerApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), srv.ThuysTalkRequestHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        with srv._DOC_CHECK_LOCK:
+            srv._DOC_CHECK_HOURLY_HITS.clear()
+            srv._DOC_CHECK_GUEST_DAILY.clear()
+            srv._DOC_CHECK_USER_DAILY.clear()
+            srv._DOC_CHECK_AI_SITE_DAILY.clear()
+            srv._DOC_CHECK_SESSIONS.clear()
+            srv._DOC_CHECK_JOBS.clear()
+            srv._ACTIVE_SESSION_SOURCE_IDS.clear()
+            srv._IN_FLIGHT_SOURCE_IDS.clear()
+        with srv._AI_LOCK:
+            srv._AI_USER_SENDS.clear()
+            srv._AI_IP_SENDS.clear()
+            srv._AI_GLOBAL_HOURLY_SENDS.clear()
+            srv._AI_GLOBAL_DAILY_SENDS.clear()
+
+    def _req(self, method: str, path: str, body: bytes | str | dict | None = None, headers: dict | None = None):
+        hdrs = {"Origin": "http://localhost:8099"}
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if body is not None:
+            if isinstance(body, dict):
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            elif isinstance(body, str):
+                data = body.encode("utf-8")
+            else:
+                data = body
+        req = urllib.request.Request(self.base_url + path, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {"raw": raw}
+            return err.code, parsed
+
+    def _wait_job_done(self, job_id: str, timeout_s: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout_s
+        saw_rules_done = False
+        while time.monotonic() < deadline:
+            st, data = self._req("GET", f"/api/doc-check/job?id={job_id}")
+            self.assertEqual(st, 200)
+            if data.get("status") == "rules_done":
+                saw_rules_done = True
+            if data.get("status") in ("done", "error"):
+                data["_sawRulesDone"] = saw_rules_done
+                return data
+            time.sleep(0.05)
+        self.fail(f"Job {job_id} did not finish within {timeout_s}s")
+
+    def test_routes_cors_and_end_text_plain(self):
+        # Old route removed
+        st, _ = self._req("POST", "/api/doc-check", {"files": []})
+        self.assertEqual(st, 404)
+
+        # Disallowed origin -> 403
+        st, _ = self._req("GET", "/api/doc-check/quota", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(st, 403)
+
+        # text/plain rejected on non-/end routes with 415
+        st, _ = self._req("POST", "/api/notebook-query", "{}", headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        st, _ = self._req("POST", "/api/doc-check/analyze", "{}", headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+
+        # text/plain accepted on /api/doc-check/end (R6-14)
+        st, data = self._req("POST", "/api/doc-check/end", json.dumps({"session": "TEST_NONEXISTENT"}), headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 200)
+        self.assertTrue(data["ok"])
+
+        # /api/doc-check/end > 4 KiB -> 413
+        st, _ = self._req("POST", "/api/doc-check/end", "x" * 5000, headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 413)
+
+    def test_quota_modes_and_firestore_consent(self):
+        # Guest
+        st, data = self._req("GET", "/api/doc-check/quota")
+        self.assertEqual(st, 200)
+        self.assertFalse(data["authenticated"])
+        self.assertEqual(data["mode"], "machine")
+        self.assertEqual(data["modeReason"], "guest")
+        self.assertEqual((data["remaining"], data["limit"]), (2, 2))
+
+        # User with consent v1 -> consentUpdateRequired=True, modeReason="consent"
+        fake_verify = (True, 200, {"uid": "TEST_UID_1", "email": "test.user@example.com"}, "")
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_verify), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 1)):
+            st, data = self._req("GET", "/api/doc-check/quota", headers={"Authorization": "Bearer TEST_TOK"})
+            self.assertEqual(st, 200)
+            self.assertTrue(data["authenticated"])
+            self.assertTrue(data["consentUpdateRequired"])
+            self.assertEqual(data["mode"], "machine")
+            self.assertEqual(data["modeReason"], "consent")
+            self.assertEqual((data["remaining"], data["limit"]), (10, 10))
+
+        # User with consent v2 when notebook ID missing -> modeReason="ai_off"
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_verify), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, srv.CURRENT_PRIVACY_CONSENT_VERSION)), \
+             mock.patch.dict(srv.os.environ, {"THUYSTALK_DOCCHECK_NOTEBOOK_ID": ""}, clear=False):
+            st, data = self._req("GET", "/api/doc-check/quota", headers={"Authorization": "Bearer TEST_TOK"})
+            self.assertEqual(st, 200)
+            self.assertFalse(data["consentUpdateRequired"])
+            self.assertEqual(data["mode"], "machine")
+            self.assertEqual(data["modeReason"], "ai_off")
+
+        # Simulated Firestore read error -> machine mode safely
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_verify), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(False, 0)):
+            st, data = self._req("GET", "/api/doc-check/quota", headers={"Authorization": "Bearer TEST_TOK"})
+            self.assertEqual(st, 200)
+            self.assertEqual(data["mode"], "machine")
+            self.assertEqual(data["modeReason"], "consent")
+
+    def test_early_token_rejection_and_semaphore_limit(self):
+        # Bad token -> 401
+        with mock.patch.object(
+            srv.ThuysTalkRequestHandler,
+            "_verify_firebase_id_token",
+            return_value=(False, 401, None, "Phiên đăng nhập không hợp lệ."),
+        ):
+            st, _ = self._req("POST", "/api/doc-check/analyze", {"notes": "TEST"}, headers={"Authorization": "Bearer BAD"})
+            self.assertEqual(st, 401)
+
+        # Unverified email -> 403
+        with mock.patch.object(
+            srv.ThuysTalkRequestHandler,
+            "_verify_firebase_id_token",
+            return_value=(False, 403, None, "Tài khoản chưa xác thực email."),
+        ):
+            st, _ = self._req("POST", "/api/doc-check/analyze", {"notes": "TEST"}, headers={"Authorization": "Bearer UNVER"})
+            self.assertEqual(st, 403)
+
+        # Semaphore(2) busy -> 429 before body
+        self.assertTrue(srv._DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False))
+        self.assertTrue(srv._DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False))
+        try:
+            pad_body = {"notes": "TEST " + ("x" * 5000)}  # > 4096 bytes triggers header preflight semaphore
+            # Trigger length check cleanly using files array > 4096
+            big_txt = base64.b64encode(b"TEST CONTENT " * 400).decode("ascii")
+            st, data = self._req("POST", "/api/doc-check/analyze", {"files": [{"name": "TEST.txt", "contentBase64": big_txt}]})
+            self.assertEqual(st, 429)
+            self.assertEqual(data.get("error_code"), "doccheck_busy")
+        finally:
+            srv._DOC_CHECK_WORKER_SEMAPHORE.release()
+            srv._DOC_CHECK_WORKER_SEMAPHORE.release()
+
+    def test_guest_2_turns_image_refund_and_hourly_limit(self):
+        img_b64 = base64.b64encode(_make_tiny_png()).decode("ascii")
+        txt_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: TEST-01\nSeller: TEST ACME CO\n").decode("ascii")
+
+        # Lần 1: toàn ảnh, không notes -> chạy xong hoàn lượt (remaining vẫn 2)
+        st, d1 = self._req("POST", "/api/doc-check/analyze", {"files": [{"name": "TEST_img.png", "contentBase64": img_b64}]})
+        self.assertEqual(st, 200)
+        j1 = self._wait_job_done(d1["jobId"])
+        self.assertTrue(j1["refunded"])
+        self.assertEqual(j1["remaining"], 2)
+
+        # Lần 2: gửi tệp chữ -> trừ lượt 1 (remaining = 1)
+        st, d2 = self._req("POST", "/api/doc-check/analyze", {
+            "session": d1["session"],
+            "files": [{"name": "TEST_inv.txt", "contentBase64": txt_b64}],
+        })
+        self.assertEqual(st, 200)
+        j2 = self._wait_job_done(d2["jobId"])
+        self.assertFalse(j2["refunded"])
+        self.assertEqual(j2["remaining"], 1)
+        self.assertEqual(j2["ruleResult"]["preliminary"], True)
+        self.assertNotIn("prompt", j2)
+        self.assertNotIn("sourceIds", j2)
+
+        # Lần 3: gửi ảnh KÈM notes -> trừ lượt 2 (remaining = 0)
+        st, d3 = self._req("POST", "/api/doc-check/analyze", {
+            "session": d1["session"],
+            "notes": "TEST ảnh chứng từ cần lưu ý gì?",
+            "files": [{"name": "TEST_img2.png", "contentBase64": img_b64}],
+        })
+        self.assertEqual(st, 200)
+        j3 = self._wait_job_done(d3["jobId"])
+        self.assertFalse(j3["refunded"])
+        self.assertEqual(j3["remaining"], 0)
+
+        # Lần 4 (lượt thứ 3 tính phí): bị 429 doccheck_login_required
+        st, d4 = self._req("POST", "/api/doc-check/analyze", {"notes": "TEST câu thứ 3"})
+        self.assertEqual(st, 429)
+        self.assertEqual(d4.get("error_code"), "doccheck_login_required")
+        self.assertTrue(d4.get("loginRequired"))
+
+    def test_session_lifecycle_ownership_full_and_logged_in_quotas(self):
+        fake_user_a = (True, 200, {"uid": "TEST_UID_A", "email": "a@example.com"}, "")
+        fake_user_b = (True, 200, {"uid": "TEST_UID_B", "email": "b@example.com"}, "")
+        txt_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: TEST-A1\n").decode("ascii")
+
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user_a), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 1)):
+            # 1. Tạo phiên
+            st, res1 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": "TEST_a1.txt", "contentBase64": txt_b64}]},
+                headers={"Authorization": "Bearer TOK_A"},
+            )
+            self.assertEqual(st, 200)
+            sess_id = res1["session"]
+            self._wait_job_done(res1["jobId"])
+
+            # 2. Hỏi tiếp 0 tệp -> không trừ vào 10 lượt gửi tệp
+            st, res2 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": sess_id, "notes": "TEST hỏi tiếp"},
+                headers={"Authorization": "Bearer TOK_A"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(res2["remaining"], 9)
+            self._wait_job_done(res2["jobId"])
+
+            # 3. Vượt 8 tệp cộng dồn -> 413 session_full
+            st, res_full = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": sess_id, "files": [{"name": f"TEST_{i}.txt", "contentBase64": txt_b64} for i in range(8)]},
+                headers={"Authorization": "Bearer TOK_A"},
+            )
+            self.assertEqual(st, 413)
+            self.assertEqual(res_full.get("error_code"), "session_full")
+
+        # 4. Người B dùng mã phiên của người A -> 403 session_owner
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user_b), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 1)):
+            st, res_b = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": sess_id, "notes": "TEST"},
+                headers={"Authorization": "Bearer TOK_B"},
+            )
+            self.assertEqual(st, 403)
+            self.assertEqual(res_b.get("error_code"), "session_owner")
+
+        # 5. Kết thúc phiên bằng /end -> dùng lại trả 409 session_expired
+        st, _ = self._req("POST", "/api/doc-check/end", json.dumps({"session": sess_id}), headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 200)
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user_a), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 1)):
+            st, res_exp = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": sess_id, "notes": "TEST sau khi end"},
+                headers={"Authorization": "Bearer TOK_A"},
+            )
+            self.assertEqual(st, 409)
+            self.assertEqual(res_exp.get("error_code"), "session_expired")
+
+
+if __name__ == "__main__":
+    unittest.main()

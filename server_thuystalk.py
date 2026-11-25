@@ -42,6 +42,9 @@ from pathlib import Path
 from google.auth.transport import requests as google_auth_requests
 from google.oauth2 import id_token as google_id_token
 
+import doc_checker_rules
+import doc_checker_worker
+
 PORT = 8099
 WEB_DIR = Path(__file__).resolve().parent
 STATIC_DIR = WEB_DIR / "public"
@@ -60,19 +63,34 @@ ALLOWED_ORIGINS = {
     "http://127.0.0.1:8099",
 }
 MAX_POST_BODY_BYTES = 5 * 1024 * 1024  # 5 MB
-MAX_DOC_CHECK_BODY_BYTES = 20 * 1024 * 1024  # 20 MB for base64 document bundles
-DOC_AUDIT_RECEIVER = "thuystalk.official@gmail.com"
-DOC_CHECK_DISCLAIMER = "AI có thể có sai sót, liên hệ Thúy 0767.648.862 để được tư vấn cụ thể."
-DOC_CHECK_ALLOWED_EXTENSIONS = {
-    ".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".jpg", ".jpeg", ".png", ".webp",
-}
-DOC_TRAINING_ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".xlsx", ".docx", ".pdf"}
 DOC_CHECK_MAX_FILES = 8
 DOC_CHECK_MAX_SINGLE_FILE_BYTES = 8 * 1024 * 1024
 DOC_CHECK_MAX_TOTAL_FILE_BYTES = 14 * 1024 * 1024
+MAX_DOC_CHECK_BODY_BYTES = math.ceil(DOC_CHECK_MAX_TOTAL_FILE_BYTES * 4 / 3) + 256 * 1024
+DOC_CHECK_END_MAX_BODY_BYTES = 4 * 1024
+CURRENT_PRIVACY_CONSENT_VERSION = 2
+DOC_AUDIT_RECEIVER = "thuystalk.official@gmail.com"
+DOC_CHECK_DISCLAIMER = "Kết quả sơ bộ; AI có thể có sai sót, liên hệ Thúy 0767.648.862 để được tư vấn cụ thể."
+DOC_CHECK_ALLOWED_EXTENSIONS = {
+    ".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md", ".jpg", ".jpeg", ".png", ".webp",
+}
+DOC_TRAINING_ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".xlsx", ".docx", ".pdf"}
 DOC_CHECK_IP_HOURLY_LIMIT = 15
+DOC_CHECK_SESSION_TTL_SECONDS = 12 * 3600
+DOC_CHECK_JOB_TTL_SECONDS = 30 * 60
+DOC_CHECK_MAX_JOBS = 200
 _DOC_CHECK_LOCK = threading.Lock()
+_DOC_CHECK_WORKER_SEMAPHORE = threading.Semaphore(2)
 _DOC_CHECK_IP_HITS = {}
+_DOC_CHECK_HOURLY_HITS = {}
+_DOC_CHECK_GUEST_DAILY = {}
+_DOC_CHECK_USER_DAILY = {}
+_DOC_CHECK_AI_SITE_DAILY = {}
+_DOC_CHECK_SESSIONS = {}
+_DOC_CHECK_JOBS = {}
+_ACTIVE_SESSION_SOURCE_IDS = set()
+_IN_FLIGHT_SOURCE_IDS = set()
+_DOC_CHECK_AI_STAGE_RUNNER = None
 _DOC_RULES_CACHE = {"fetched_at": 0.0, "text": ""}
 GOOGLE_AUTH_REQUEST = google_auth_requests.Request()
 DEVICE_CODE_TTL_SECONDS = 600
@@ -1201,6 +1219,410 @@ def _send_confidential_dossier_email(customer_meta: dict, decoded_files: list, a
                 pass
 
 
+def _vn_day_key(now: float) -> str:
+    return datetime.datetime.fromtimestamp(now, tz=VN_TZ).strftime("%Y-%m-%d")
+
+
+def _next_vn_midnight_ts(now: float) -> float:
+    dt = datetime.datetime.fromtimestamp(now, tz=VN_TZ)
+    tomorrow = (dt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return tomorrow.timestamp()
+
+
+def _rebuild_active_session_source_ids_locked():
+    _ACTIVE_SESSION_SOURCE_IDS.clear()
+    for sess in _DOC_CHECK_SESSIONS.values():
+        for sid in sess.get("source_ids") or []:
+            if sid:
+                _ACTIVE_SESSION_SOURCE_IDS.add(sid)
+    for sid in _IN_FLIGHT_SOURCE_IDS:
+        if sid:
+            _ACTIVE_SESSION_SOURCE_IDS.add(sid)
+
+
+def _prune_doc_check_state_locked(now: float):
+    hour_cutoff = now - 3600.0
+    for key in list(_DOC_CHECK_HOURLY_HITS.keys()):
+        kept = [ts for ts in _DOC_CHECK_HOURLY_HITS[key] if ts >= hour_cutoff]
+        if kept:
+            _DOC_CHECK_HOURLY_HITS[key] = kept
+        else:
+            _DOC_CHECK_HOURLY_HITS.pop(key, None)
+
+    today_vn = _vn_day_key(now)
+    for daily_map in (_DOC_CHECK_GUEST_DAILY, _DOC_CHECK_USER_DAILY, _DOC_CHECK_AI_SITE_DAILY):
+        for dk in list(daily_map.keys()):
+            if dk != today_vn:
+                daily_map.pop(dk, None)
+
+    sess_cutoff = now - DOC_CHECK_SESSION_TTL_SECONDS
+    for sid in list(_DOC_CHECK_SESSIONS.keys()):
+        if float(_DOC_CHECK_SESSIONS[sid].get("last_used_at", 0)) < sess_cutoff:
+            _DOC_CHECK_SESSIONS.pop(sid, None)
+    _rebuild_active_session_source_ids_locked()
+
+    job_cutoff = now - DOC_CHECK_JOB_TTL_SECONDS
+    for jid in list(_DOC_CHECK_JOBS.keys()):
+        if float(_DOC_CHECK_JOBS[jid].get("created_at", 0)) < job_cutoff:
+            _DOC_CHECK_JOBS.pop(jid, None)
+    if len(_DOC_CHECK_JOBS) > DOC_CHECK_MAX_JOBS:
+        evict_order = sorted(
+            _DOC_CHECK_JOBS.items(),
+            key=lambda kv: (
+                0 if kv[1].get("status") in ("done", "error") else 1,
+                float(kv[1].get("created_at", 0)),
+            ),
+        )
+        for jid, _ in evict_order[: len(_DOC_CHECK_JOBS) - DOC_CHECK_MAX_JOBS]:
+            _DOC_CHECK_JOBS.pop(jid, None)
+
+
+def _fetch_learner_consent_version(uid: str, bearer_token: str) -> tuple[bool, int]:
+    """Đọc learners/{uid}.consentVersion từ Firestore REST bằng chính ID token của khách (timeout 5s)."""
+    if not uid or not bearer_token:
+        return False, 0
+    url = (
+        f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}"
+        f"/databases/(default)/documents/learners/{urllib.parse.quote(uid, safe='')}"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {bearer_token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(doc, dict):
+            return False, 0
+        fields = doc.get("fields") or {}
+        if not isinstance(fields, dict):
+            return False, 0
+        cv_field = fields.get("consentVersion")
+        if not isinstance(cv_field, dict) or not cv_field:
+            return True, 1
+        raw_v = cv_field.get("integerValue") or cv_field.get("doubleValue") or cv_field.get("stringValue")
+        if raw_v is None or str(raw_v).strip() == "":
+            return True, 1
+        return True, int(float(str(raw_v).strip()))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            # Chưa có hồ sơ learners/{uid} -> coi như bản 1 (cần đồng ý bản mới)
+            return True, 1
+        return False, 0
+    except Exception:
+        return False, 0
+
+
+def _check_doc_check_ai_availability(now: float) -> tuple[bool, str, float]:
+    """Kiểm tra cấu hình sổ Card 04, tệp tạm dừng và hạn mức NLM (Commit 4 mở rộng đầy đủ)."""
+    nb_id = (os.environ.get("THUYSTALK_DOCCHECK_NOTEBOOK_ID") or "").strip()
+    if not nb_id:
+        return False, "ai_off", 0.0
+    pause_file = WEB_DIR / "runtime" / "c04_ai_paused.json"
+    if pause_file.exists():
+        return False, "ai_paused", now + 3600.0
+    if _DOC_CHECK_AI_STAGE_RUNNER is None:
+        return False, "ai_off", 0.0
+    if callable(_DOC_CHECK_AI_QUOTA_CHECKER):
+        return _DOC_CHECK_AI_QUOTA_CHECKER(nb_id, now)
+    return True, "", 0.0
+
+
+_DOC_CHECK_AI_QUOTA_CHECKER = None
+
+
+def _determine_doc_check_mode(identity: dict | None, bearer_token: str, now: float) -> dict:
+    """Xác định chế độ AI/Máy, modeReason và consentUpdateRequired theo R4-01, R4-04, R4-17."""
+    if not identity:
+        return {
+            "authenticated": False,
+            "mode": "machine",
+            "modeReason": "guest",
+            "consentUpdateRequired": False,
+            "aiPausedUntil": 0.0,
+        }
+
+    email = str(identity.get("email") or "").lower()
+    uid = str(identity.get("uid") or "")
+    if email in ADMIN_EMAILS:
+        consent_ok = True
+        consent_update_required = False
+    else:
+        fetch_ok, ver = _fetch_learner_consent_version(uid, bearer_token)
+        if fetch_ok:
+            consent_ok = ver >= CURRENT_PRIVACY_CONSENT_VERSION
+            consent_update_required = not consent_ok
+        else:
+            consent_ok = False
+            consent_update_required = False
+
+    if not consent_ok:
+        return {
+            "authenticated": True,
+            "mode": "machine",
+            "modeReason": "consent",
+            "consentUpdateRequired": consent_update_required,
+            "aiPausedUntil": 0.0,
+        }
+
+    ai_ok, ai_reason, paused_until = _check_doc_check_ai_availability(now)
+    if not ai_ok:
+        return {
+            "authenticated": True,
+            "mode": "machine",
+            "modeReason": ai_reason,
+            "consentUpdateRequired": False,
+            "aiPausedUntil": paused_until,
+        }
+
+    site_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_DAILY_LIMIT", 30)
+    today_vn = _vn_day_key(now)
+    with _DOC_CHECK_LOCK:
+        _prune_doc_check_state_locked(now)
+        site_used = len(_DOC_CHECK_AI_SITE_DAILY.get(today_vn, []))
+    if site_used >= site_limit:
+        return {
+            "authenticated": True,
+            "mode": "machine",
+            "modeReason": "ai_limit",
+            "consentUpdateRequired": False,
+            "aiPausedUntil": _next_vn_midnight_ts(now),
+        }
+
+    return {
+        "authenticated": True,
+        "mode": "ai",
+        "modeReason": "",
+        "consentUpdateRequired": False,
+        "aiPausedUntil": 0.0,
+    }
+
+
+def _get_doc_check_quota_counts(actor_type: str, actor_key: str, now: float) -> tuple[int, int]:
+    """Trả về (remaining, limit) cho khách (2/ngày IP) hoặc user (10/ngày uid)."""
+    today_vn = _vn_day_key(now)
+    if actor_type == "ip":
+        limit = _get_positive_int_env("THUYSTALK_DOCCHECK_GUEST_DAILY", 2)
+        with _DOC_CHECK_LOCK:
+            _prune_doc_check_state_locked(now)
+            used = len(_DOC_CHECK_GUEST_DAILY.get(today_vn, {}).get(actor_key, []))
+        return max(0, limit - used), limit
+    limit = _get_positive_int_env("THUYSTALK_DOCCHECK_USER_DAILY", 10)
+    with _DOC_CHECK_LOCK:
+        _prune_doc_check_state_locked(now)
+        used = len(_DOC_CHECK_USER_DAILY.get(today_vn, {}).get(actor_key, []))
+    return max(0, limit - used), limit
+
+
+def _refund_doc_check_daily_turn(
+    actor_type: str,
+    actor_key: str,
+    day_key: str,
+    daily_token_ts: float | None,
+    ai_site_token_ts: float | None,
+):
+    """Hoàn trả lượt ngày (giữ nguyên lượt giờ 15/giờ theo kế hoạch)."""
+    with _DOC_CHECK_LOCK:
+        if daily_token_ts is not None:
+            daily_map = _DOC_CHECK_GUEST_DAILY if actor_type == "ip" else _DOC_CHECK_USER_DAILY
+            day_bucket = daily_map.get(day_key, {})
+            hits = day_bucket.get(actor_key, [])
+            if daily_token_ts in hits:
+                hits.remove(daily_token_ts)
+        if ai_site_token_ts is not None:
+            site_hits = _DOC_CHECK_AI_SITE_DAILY.get(day_key, [])
+            if ai_site_token_ts in site_hits:
+                site_hits.remove(ai_site_token_ts)
+
+
+def _execute_doc_check_job_worker(
+    job_id: str,
+    session_id: str,
+    actor_type: str,
+    actor_key: str,
+    identity: dict | None,
+    trade_type: str,
+    notes: str,
+    decoded_files: list[dict],
+    mode: str,
+    mode_reason: str,
+    day_key: str,
+    daily_token_ts: float | None,
+    ai_site_token_ts: float | None,
+    worker_slot_acquired: bool,
+):
+    """Luồng nền chạy tiến trình con đọc tệp, đối chiếu quy tắc D-03 và gọi AI (nếu bật)."""
+    local_worker_held = worker_slot_acquired
+    try:
+        extracted_results: list[dict] = []
+        if decoded_files:
+            with _DOC_CHECK_LOCK:
+                job = _DOC_CHECK_JOBS.get(job_id)
+                if job:
+                    job["status"] = "extracting"
+            extracted_results = doc_checker_worker.run_worker_extract(decoded_files, mode=mode)
+            if local_worker_held:
+                _DOC_CHECK_WORKER_SEMAPHORE.release()
+                local_worker_held = False
+
+        now = time.time()
+        clean_images_for_upload = []
+        new_session_records = []
+        for idx, file_item in enumerate(decoded_files):
+            raw_bytes = file_item["bytes"]
+            res = extracted_results[idx] if idx < len(extracted_results) else {
+                "filename": file_item["filename"],
+                "ext": Path(file_item["filename"]).suffix.lower(),
+                "status": "không đọc được",
+                "reason": "tệp hỏng",
+                "text": "",
+                "tables": [],
+                "isScan": False,
+                "cleanBytes": b"",
+                "cleanExt": "",
+            }
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            rec = {
+                "filename": file_item["filename"],
+                "sha256": sha,
+                "size": len(raw_bytes),
+                "status": res.get("status", "không đọc được"),
+                "reason": res.get("reason", ""),
+                "text": res.get("text", ""),
+                "tables": res.get("tables") or [],
+                "isScan": bool(res.get("isScan")),
+            }
+            new_session_records.append(rec)
+            # Chuẩn bị bản tải lên NLM (nếu chế độ AI): giữ bytes gốc PDF/DOCX/TXT/MD/CSV, EXIF-stripped ảnh, .txt cho XLSX
+            if mode == "ai" and rec["status"] in ("đọc được", "AI đọc"):
+                ext = Path(file_item["filename"]).suffix.lower()
+                if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    c_bytes = res.get("cleanBytes") or b""
+                    c_ext = res.get("cleanExt") or ext
+                    if c_bytes:
+                        clean_images_for_upload.append((file_item["filename"], c_ext, c_bytes))
+                elif ext == ".xlsx":
+                    txt_bytes = (rec["text"] or "").encode("utf-8")
+                    if txt_bytes:
+                        clean_images_for_upload.append((file_item["filename"], ".txt", txt_bytes))
+                else:
+                    clean_images_for_upload.append((file_item["filename"], ext, raw_bytes))
+            # Thả bytes thô khỏi dict ngay khi không còn cần ở bước extract
+            file_item["bytes"] = b""
+
+        with _DOC_CHECK_LOCK:
+            sess = _DOC_CHECK_SESSIONS.get(session_id)
+            if not sess:
+                raise RuntimeError("session_missing")
+            sess["files"].extend(new_session_records)
+            for rec in new_session_records:
+                sess["file_hashes"].add(rec["sha256"])
+            sess["total_bytes"] += sum(r["size"] for r in new_session_records)
+            sess["file_count"] = len(sess["files"])
+            sess["mode"] = mode
+            sess["last_used_at"] = now
+            all_session_files = list(sess["files"])
+
+        rule_result = doc_checker_rules.evaluate_session_rules(
+            all_session_files,
+            trade_type=trade_type,
+            mode=mode,
+        )
+        with _DOC_CHECK_LOCK:
+            sess = _DOC_CHECK_SESSIONS.get(session_id)
+            if sess:
+                sess["latest_rule_result"] = rule_result
+                sess["last_used_at"] = time.time()
+            job = _DOC_CHECK_JOBS.get(job_id)
+            if job:
+                job["status"] = "rules_done"
+                job["ruleResult"] = rule_result
+                job["files"] = rule_result.get("files", [])
+
+        # G-C04-R6-05: Chế độ máy, có tệp gửi lên nhưng không đọc được tệp nào (toàn ảnh/scan/lỗi) và không có câu hỏi -> hoàn lượt
+        readable_new = sum(1 for r in new_session_records if r["status"] == "đọc được")
+        refunded = False
+        if mode == "machine" and decoded_files and readable_new == 0 and not notes:
+            _refund_doc_check_daily_turn(actor_type, actor_key, day_key, daily_token_ts, ai_site_token_ts)
+            refunded = True
+            daily_token_ts = None
+            ai_site_token_ts = None
+
+        # Xác định có cần chạy bước AI hay không:
+        # - Chế độ AI: luôn chạy nếu có tệp mới hoặc câu hỏi
+        # - Chế độ máy: CHỈ chạy nếu khách có nhập notes (hỏi từ KB_), không gửi nội dung tệp của họ
+        should_run_ai = (mode == "ai") or (mode == "machine" and bool(notes))
+        ai_status = mode_reason or ("ai_login" if not identity else "ai_done")
+        ai_analysis = ""
+        ai_paused_until = 0.0
+
+        if should_run_ai and callable(_DOC_CHECK_AI_STAGE_RUNNER):
+            ai_out = _DOC_CHECK_AI_STAGE_RUNNER(
+                job_id=job_id,
+                session_id=session_id,
+                actor_type=actor_type,
+                actor_key=actor_key,
+                identity=identity,
+                mode=mode,
+                notes=notes,
+                upload_items=clean_images_for_upload,
+                rule_result=rule_result,
+                refund_fn=lambda: _refund_doc_check_daily_turn(actor_type, actor_key, day_key, daily_token_ts, ai_site_token_ts),
+            )
+            ai_status = ai_out.get("aiStatus", "done")
+            ai_analysis = ai_out.get("analysis", "")
+            ai_paused_until = float(ai_out.get("aiPausedUntil") or 0.0)
+        elif should_run_ai and not callable(_DOC_CHECK_AI_STAGE_RUNNER):
+            ai_status = mode_reason or "ai_off"
+        else:
+            if not identity:
+                ai_status = "ai_login"
+            elif mode_reason == "consent":
+                ai_status = "ai_consent"
+            elif mode_reason in ("ai_paused", "ai_limit", "ai_off"):
+                ai_status = mode_reason
+            else:
+                ai_status = "done"
+
+        rem_after, lim_after = _get_doc_check_quota_counts(actor_type, actor_key, time.time())
+        with _DOC_CHECK_LOCK:
+            job = _DOC_CHECK_JOBS.get(job_id)
+            if job:
+                job.update(
+                    {
+                        "status": "done",
+                        "finished_at": time.time(),
+                        "aiStatus": ai_status,
+                        "analysis": ai_analysis,
+                        "aiPausedUntil": ai_paused_until,
+                        "disclaimer": DOC_CHECK_DISCLAIMER,
+                        "remaining": rem_after,
+                        "limit": lim_after,
+                        "refunded": refunded,
+                    }
+                )
+    except Exception as exc:
+        _refund_doc_check_daily_turn(actor_type, actor_key, day_key, daily_token_ts, ai_site_token_ts)
+        print(f"[DOC_CHECK JOB ERROR] job={job_id[:8]} err={type(exc).__name__}", flush=True)
+        with _DOC_CHECK_LOCK:
+            job = _DOC_CHECK_JOBS.get(job_id)
+            if job:
+                job.update(
+                    {
+                        "status": "error",
+                        "finished_at": time.time(),
+                        "error_code": "doccheck_error",
+                        "error": "Quá trình kiểm tra bộ chứng từ gặp gián đoạn. Lượt của bạn đã được hoàn lại.",
+                    }
+                )
+    finally:
+        if local_worker_held:
+            _DOC_CHECK_WORKER_SEMAPHORE.release()
+
+
 class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
@@ -1320,6 +1742,22 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_notebook_job_status(parsed)
             return
 
+        if parsed.path == "/api/doc-check/quota":
+            if not self._is_origin_allowed():
+                self.close_connection = True
+                self._send_json(403, {"ok": False, "error": "Origin không được phép."})
+                return
+            self.handle_doc_check_quota()
+            return
+
+        if parsed.path == "/api/doc-check/job":
+            if not self._is_origin_allowed():
+                self.close_connection = True
+                self._send_json(403, {"ok": False, "error": "Origin không được phép."})
+                return
+            self.handle_doc_check_job(parsed)
+            return
+
         raw_path = urllib.parse.unquote(parsed.path)
         if "\x00" in raw_path or "\\" in raw_path:
             self.send_error(404, "Not Found")
@@ -1349,7 +1787,8 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             "/api/send-bulk-email",
             "/api/device/send-code",
             "/api/device/verify",
-            "/api/doc-check",
+            "/api/doc-check/analyze",
+            "/api/doc-check/end",
             "/api/parse-doc-training",
         }
         if parsed.path not in allowed_post_routes:
@@ -1363,7 +1802,12 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if content_type != "application/json":
+        if parsed.path == "/api/doc-check/end":
+            if content_type not in ("application/json", "text/plain"):
+                self.close_connection = True
+                self._send_json(415, {"ok": False, "error": "Chỉ chấp nhận JSON hoặc text/plain."})
+                return
+        elif content_type != "application/json":
             self.close_connection = True
             self._send_json(415, {"ok": False, "error": "Chỉ chấp nhận Content-Type: application/json."})
             return
@@ -1375,14 +1819,21 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "Header Content-Length không hợp lệ."})
             return
 
-        max_body = MAX_DOC_CHECK_BODY_BYTES if parsed.path == "/api/doc-check" else MAX_POST_BODY_BYTES
+        if parsed.path == "/api/doc-check/end":
+            max_body = DOC_CHECK_END_MAX_BODY_BYTES
+        elif parsed.path in ("/api/doc-check/analyze", "/api/doc-check/send"):
+            max_body = MAX_DOC_CHECK_BODY_BYTES
+        else:
+            max_body = MAX_POST_BODY_BYTES
         if content_length < 0 or content_length > max_body:
-            limit_mb = max_body // (1024 * 1024)
+            limit_label = "4 KB" if max_body == DOC_CHECK_END_MAX_BODY_BYTES else f"{max_body // (1024 * 1024)} MB"
             self.close_connection = True
-            self._send_json(413, {"ok": False, "error": f"Dữ liệu gửi lên vượt quá giới hạn {limit_mb} MB."})
+            self._send_json(413, {"ok": False, "error": f"Dữ liệu gửi lên vượt quá giới hạn {limit_label}."})
             return
 
         learner_identity = None
+        doc_preflight = None
+        worker_slot_acquired = False
         if parsed.path in ("/api/parse-excel", "/api/send-bulk-email", "/api/parse-doc-training"):
             auth_ok, status_code, auth_msg = self._verify_admin_token()
             if not auth_ok:
@@ -1396,27 +1847,41 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json(status_code, {"ok": False, "error": auth_res})
                 return
             learner_identity = auth_res
+        elif parsed.path == "/api/doc-check/analyze":
+            ok_pre, err_st, err_payload, doc_preflight, worker_slot_acquired = self._preflight_doc_check_analyze(content_length)
+            if not ok_pre:
+                self.close_connection = True
+                self._send_json(err_st, err_payload)
+                return
 
         try:
-            payload = self._read_json_body(content_length)
-        except Exception as exc:
-            self._send_json(400, {"ok": False, "error": f"JSON body không hợp lệ: {exc}"})
-            return
+            try:
+                payload = self._read_json_body(content_length)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"JSON body không hợp lệ: {exc}"})
+                return
 
-        if parsed.path == "/api/notebook-query":
-            self.handle_notebook_query(payload)
-        elif parsed.path == "/api/parse-excel":
-            self.handle_parse_excel(payload)
-        elif parsed.path == "/api/send-bulk-email":
-            self.handle_send_bulk_email(payload)
-        elif parsed.path == "/api/device/send-code":
-            self.handle_device_send_code(payload, learner_identity)
-        elif parsed.path == "/api/device/verify":
-            self.handle_device_verify(payload, learner_identity)
-        elif parsed.path == "/api/doc-check":
-            self.handle_doc_check(payload)
-        elif parsed.path == "/api/parse-doc-training":
-            self.handle_parse_doc_training(payload)
+            if parsed.path == "/api/notebook-query":
+                self.handle_notebook_query(payload)
+            elif parsed.path == "/api/parse-excel":
+                self.handle_parse_excel(payload)
+            elif parsed.path == "/api/send-bulk-email":
+                self.handle_send_bulk_email(payload)
+            elif parsed.path == "/api/device/send-code":
+                self.handle_device_send_code(payload, learner_identity)
+            elif parsed.path == "/api/device/verify":
+                self.handle_device_verify(payload, learner_identity)
+            elif parsed.path == "/api/doc-check/analyze":
+                handed_off = self.handle_doc_check_analyze(payload, doc_preflight, worker_slot_acquired)
+                if handed_off:
+                    worker_slot_acquired = False
+            elif parsed.path == "/api/doc-check/end":
+                self.handle_doc_check_end(payload)
+            elif parsed.path == "/api/parse-doc-training":
+                self.handle_parse_doc_training(payload)
+        finally:
+            if worker_slot_acquired:
+                _DOC_CHECK_WORKER_SEMAPHORE.release()
 
     def handle_send_bulk_email(self, payload: dict):
         try:
@@ -2000,6 +2465,445 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             "confidentialEmailError": "" if mail_ok else mail_err,
             "disclaimer": DOC_CHECK_DISCLAIMER,
         })
+
+    def _get_client_ip(self) -> str:
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").split(",", 1)[0].strip()
+        client_ip = cf_ip or (self.client_address[0] if getattr(self, "client_address", None) else "") or "127.0.0.1"
+        return str(client_ip)[:64]
+
+    def _preflight_doc_check_analyze(self, content_length: int):
+        """Kiểm tra token, lượt giờ/ngày khách và Semaphore(2) từ header trước khi đọc body lớn."""
+        raw_auth = (self.headers.get("Authorization") or "").strip()
+        identity = None
+        bearer_token = ""
+        if raw_auth:
+            ok_tok, st_code, ident, err_msg = self._verify_firebase_id_token()
+            if not ok_tok:
+                return False, st_code, {"ok": False, "error": err_msg}, None, False
+            identity = ident
+            bearer_token = raw_auth[7:].strip()
+
+        client_ip = self._get_client_ip()
+        actor_type = "user" if identity else "ip"
+        actor_key = identity["uid"] if identity else client_ip
+        now = time.time()
+
+        with _DOC_CHECK_LOCK:
+            _prune_doc_check_state_locked(now)
+            hourly_hits = _DOC_CHECK_HOURLY_HITS.get((actor_type, actor_key), [])
+            if len(hourly_hits) >= DOC_CHECK_IP_HOURLY_LIMIT:
+                return (
+                    False,
+                    429,
+                    {
+                        "ok": False,
+                        "error_code": "doccheck_hourly_limit",
+                        "error": "Bạn đã gửi quá nhiều lần trong 1 giờ. Vui lòng thử lại sau ít phút.",
+                    },
+                    None,
+                    False,
+                )
+            if actor_type == "ip":
+                guest_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_GUEST_DAILY", 2)
+                today_vn = _vn_day_key(now)
+                used_guest = len(_DOC_CHECK_GUEST_DAILY.get(today_vn, {}).get(actor_key, []))
+                if used_guest >= guest_limit:
+                    return (
+                        False,
+                        429,
+                        {
+                            "ok": False,
+                            "error_code": "doccheck_login_required",
+                            "loginRequired": True,
+                            "remaining": 0,
+                            "limit": guest_limit,
+                            "error": "Bạn đã dùng hết 2 lượt. Đăng nhập để hỏi tiếp và để AI đọc cả ảnh, bản scan.",
+                        },
+                        None,
+                        False,
+                    )
+
+        worker_slot_acquired = False
+        if content_length > 4096:
+            if not _DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False):
+                return (
+                    False,
+                    429,
+                    {
+                        "ok": False,
+                        "error_code": "doccheck_busy",
+                        "error": "Hệ thống đang bận, bạn thử lại sau ít phút.",
+                    },
+                    None,
+                    False,
+                )
+            worker_slot_acquired = True
+
+        preflight = {
+            "identity": identity,
+            "bearer_token": bearer_token,
+            "actor_type": actor_type,
+            "actor_key": actor_key,
+            "now": now,
+        }
+        return True, 200, None, preflight, worker_slot_acquired
+
+    def handle_doc_check_quota(self):
+        """GET /api/doc-check/quota: trả về remaining, limit, authenticated, mode, modeReason, consentUpdateRequired, aiPausedUntil."""
+        raw_auth = (self.headers.get("Authorization") or "").strip()
+        identity = None
+        bearer_token = ""
+        if raw_auth:
+            ok_tok, st_code, ident, err_msg = self._verify_firebase_id_token()
+            if not ok_tok:
+                self._send_json(st_code, {"ok": False, "error": err_msg})
+                return
+            identity = ident
+            bearer_token = raw_auth[7:].strip()
+
+        actor_type = "user" if identity else "ip"
+        actor_key = identity["uid"] if identity else self._get_client_ip()
+        now = time.time()
+        mode_info = _determine_doc_check_mode(identity, bearer_token, now)
+        remaining, limit = _get_doc_check_quota_counts(actor_type, actor_key, now)
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "remaining": remaining,
+                "limit": limit,
+                "authenticated": mode_info["authenticated"],
+                "mode": mode_info["mode"],
+                "modeReason": mode_info["modeReason"],
+                "consentUpdateRequired": mode_info["consentUpdateRequired"],
+                "aiPausedUntil": mode_info["aiPausedUntil"],
+            },
+        )
+
+    def handle_doc_check_job(self, parsed):
+        """GET /api/doc-check/job?id=: trả trạng thái, kết quả máy (từ rules_done) và nhận xét AI; không lộ prompt/ID nguồn."""
+        params = urllib.parse.parse_qs(parsed.query)
+        job_id = (params.get("id") or [""])[0].strip()
+        if not job_id or len(job_id) > 64:
+            self._send_json(400, {"ok": False, "error": "Mã job kiểm tra không hợp lệ."})
+            return
+
+        now = time.time()
+        with _DOC_CHECK_LOCK:
+            _prune_doc_check_state_locked(now)
+            job = _DOC_CHECK_JOBS.get(job_id)
+            if not job:
+                self._send_json(404, {"ok": False, "error": "Phiên kiểm tra không tồn tại hoặc đã hết hạn."})
+                return
+            snapshot = {
+                "ok": job.get("status") != "error",
+                "jobId": job_id,
+                "status": job.get("status", "queued"),
+                "mode": job.get("mode", "machine"),
+                "modeReason": job.get("modeReason", ""),
+                "uploadDone": int(job.get("uploadDone", 0)),
+                "uploadTotal": int(job.get("uploadTotal", 0)),
+            }
+            if job.get("ruleResult") is not None:
+                snapshot["ruleResult"] = job["ruleResult"]
+                snapshot["files"] = job.get("files", [])
+            if job.get("status") == "done":
+                snapshot["aiStatus"] = job.get("aiStatus", "done")
+                snapshot["analysis"] = job.get("analysis", "")
+                snapshot["aiPausedUntil"] = job.get("aiPausedUntil", 0.0)
+                snapshot["disclaimer"] = job.get("disclaimer", DOC_CHECK_DISCLAIMER)
+                snapshot["remaining"] = job.get("remaining")
+                snapshot["limit"] = job.get("limit")
+                snapshot["refunded"] = bool(job.get("refunded", False))
+            elif job.get("status") == "error":
+                snapshot["error"] = job.get("error", "Đã xảy ra lỗi khi kiểm tra bộ chứng từ.")
+                snapshot["error_code"] = job.get("error_code", "doccheck_error")
+        self._send_json(200, snapshot)
+
+    def handle_doc_check_end(self, payload: dict):
+        """POST /api/doc-check/end: kết thúc phiên trong RAM (nhận cả JSON và text/plain của sendBeacon)."""
+        sess_id = str(payload.get("session") or "").strip()
+        if sess_id and len(sess_id) <= 128:
+            with _DOC_CHECK_LOCK:
+                _DOC_CHECK_SESSIONS.pop(sess_id, None)
+                _rebuild_active_session_source_ids_locked()
+        self._send_json(200, {"ok": True})
+
+    def handle_doc_check_analyze(self, payload: dict, preflight: dict, worker_slot_acquired: bool) -> bool:
+        """
+        POST /api/doc-check/analyze:
+        Nhận session (tùy chọn), tradeType, notes (<= 500 ký tự), files[{name, contentBase64}] (0-8 tệp).
+        Trả True nếu đã bàn giao worker_slot cho luồng nền.
+        """
+        identity = preflight["identity"]
+        bearer_token = preflight["bearer_token"]
+        actor_type = preflight["actor_type"]
+        actor_key = preflight["actor_key"]
+        now = preflight["now"]
+
+        sess_in = str(payload.get("session") or "").strip()
+        trade_type = str(payload.get("tradeType") or "Xuất nhập khẩu").strip()[:100]
+        notes = str(payload.get("notes") or "").strip()
+        files_in = payload.get("files")
+        if files_in is None:
+            files_in = []
+
+        if len(notes) > 500:
+            self._send_json(400, {"ok": False, "error": "Câu hỏi / ghi chú không vượt quá 500 ký tự."})
+            return False
+        if not isinstance(files_in, list):
+            self._send_json(400, {"ok": False, "error": "Danh sách tệp không hợp lệ."})
+            return False
+        if not files_in and not notes:
+            self._send_json(400, {"ok": False, "error": "Vui lòng đính kèm ít nhất 1 tệp hoặc nhập câu hỏi."})
+            return False
+        if len(files_in) > DOC_CHECK_MAX_FILES:
+            self._send_json(400, {"ok": False, "error": f"Tối đa {DOC_CHECK_MAX_FILES} tệp cho mỗi lần gửi."})
+            return False
+
+        # Nếu có tệp mà chưa giữ Semaphore(2) ở bước header (do payload <= 4096 bytes), giữ ngay tại đây
+        need_local_slot = bool(files_in) and not worker_slot_acquired
+        if need_local_slot:
+            if not _DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False):
+                self._send_json(
+                    429,
+                    {"ok": False, "error_code": "doccheck_busy", "error": "Hệ thống đang bận, bạn thử lại sau ít phút."},
+                )
+                return False
+            worker_slot_acquired = True
+
+        decoded_files = []
+        total_decoded_bytes = 0
+        try:
+            for idx, f_item in enumerate(files_in, start=1):
+                if not isinstance(f_item, dict):
+                    self._send_json(400, {"ok": False, "error": f"Dữ liệu tệp thứ {idx} không hợp lệ."})
+                    return False
+                raw_name = f_item.get("name") or f_item.get("filename")
+                fname = _sanitize_doc_filename(raw_name, fallback=f"chung-tu-{idx}.bin")
+                ext = Path(fname).suffix.lower()
+                if ext not in DOC_CHECK_ALLOWED_EXTENSIONS:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": f"Tệp '{fname}' có định dạng không được hỗ trợ. Chỉ nhận PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP.",
+                        },
+                    )
+                    return False
+                try:
+                    raw_bytes = _decode_uploaded_base64(f_item.get("contentBase64"), max_bytes=DOC_CHECK_MAX_SINGLE_FILE_BYTES)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": f"Tệp '{fname}': {exc}"})
+                    return False
+                total_decoded_bytes += len(raw_bytes)
+                if total_decoded_bytes > DOC_CHECK_MAX_TOTAL_FILE_BYTES:
+                    self._send_json(413, {"ok": False, "error": "Tổng dung lượng các tệp vượt quá giới hạn 14 MB."})
+                    return False
+                decoded_files.append({"filename": fname, "bytes": raw_bytes})
+
+            mode_info = _determine_doc_check_mode(identity, bearer_token, now)
+            mode = mode_info["mode"]
+            mode_reason = mode_info["modeReason"]
+            today_vn = _vn_day_key(now)
+
+            # Kiểm tra phiên trước khi trừ lượt để yêu cầu sai không mất lượt
+            with _DOC_CHECK_LOCK:
+                _prune_doc_check_state_locked(now)
+                if sess_in:
+                    existing_sess = _DOC_CHECK_SESSIONS.get(sess_in)
+                    if not existing_sess:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error_code": "session_expired",
+                                "error": "Phiên kiểm tra đã hết hạn hoặc máy chủ vừa khởi động lại. Vui lòng bấm Bộ mới và gửi lại tệp.",
+                            },
+                        )
+                        return False
+                    if existing_sess["actor_type"] != actor_type or existing_sess["actor_key"] != actor_key:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "error_code": "session_owner",
+                                "error": "Phiên kiểm tra thuộc về người dùng hoặc phiên đăng nhập khác.",
+                            },
+                        )
+                        return False
+                    if (
+                        existing_sess["file_count"] + len(decoded_files) > DOC_CHECK_MAX_FILES
+                        or existing_sess["total_bytes"] + total_decoded_bytes > DOC_CHECK_MAX_TOTAL_FILE_BYTES
+                    ):
+                        self._send_json(
+                            413,
+                            {
+                                "ok": False,
+                                "error_code": "session_full",
+                                "error": "Phiên hiện tại đã vượt giới hạn 8 tệp hoặc 14 MB cộng dồn. Vui lòng bấm Bộ mới để kiểm bộ khác.",
+                            },
+                        )
+                        return False
+
+            # Với user đã đăng nhập gửi câu hỏi tiếp 0 tệp -> đi qua _reserve_ai_quota_slot nếu AI sẵn sàng
+            reserved_follow_ai_ts = None
+            if actor_type == "user" and not decoded_files and notes and mode_reason not in ("ai_off", "ai_paused"):
+                ok_q, err_q_st, err_q_payload, reserved_follow_ai_ts = _reserve_ai_quota_slot("user", actor_key, now)
+                if not ok_q:
+                    self._send_json(err_q_st, err_q_payload)
+                    return False
+
+            daily_token_ts = None
+            ai_site_token_ts = None
+            guest_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_GUEST_DAILY", 2)
+            user_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_USER_DAILY", 10)
+            site_ai_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_DAILY_LIMIT", 30)
+
+            with _DOC_CHECK_LOCK:
+                _prune_doc_check_state_locked(now)
+                if actor_type == "ip":
+                    g_bucket = _DOC_CHECK_GUEST_DAILY.setdefault(today_vn, {})
+                    g_hits = g_bucket.setdefault(actor_key, [])
+                    if len(g_hits) >= guest_limit:
+                        if reserved_follow_ai_ts is not None:
+                            _release_ai_quota_slot("user", actor_key, reserved_follow_ai_ts)
+                        self._send_json(
+                            429,
+                            {
+                                "ok": False,
+                                "error_code": "doccheck_login_required",
+                                "loginRequired": True,
+                                "remaining": 0,
+                                "limit": guest_limit,
+                                "error": "Bạn đã dùng hết 2 lượt. Đăng nhập để hỏi tiếp và để AI đọc cả ảnh, bản scan.",
+                            },
+                        )
+                        return False
+                    g_hits.append(now)
+                    daily_token_ts = now
+                    remaining_after = max(0, guest_limit - len(g_hits))
+                    limit_out = guest_limit
+                else:
+                    u_bucket = _DOC_CHECK_USER_DAILY.setdefault(today_vn, {})
+                    u_hits = u_bucket.setdefault(actor_key, [])
+                    if decoded_files:
+                        if len(u_hits) >= user_limit:
+                            if reserved_follow_ai_ts is not None:
+                                _release_ai_quota_slot("user", actor_key, reserved_follow_ai_ts)
+                            reset_hhmm = _format_vn_hh_mm(_next_vn_midnight_ts(now))
+                            self._send_json(
+                                429,
+                                {
+                                    "ok": False,
+                                    "error_code": "doccheck_daily_limit",
+                                    "reset_time_str": reset_hhmm,
+                                    "remaining": 0,
+                                    "limit": user_limit,
+                                    "error": f"Bạn đã dùng hết {user_limit} lượt gửi bộ chứng từ trong ngày. Lượt mới mở lại lúc {reset_hhmm}.",
+                                },
+                            )
+                            return False
+                        u_hits.append(now)
+                        daily_token_ts = now
+                    remaining_after = max(0, user_limit - len(u_hits))
+                    limit_out = user_limit
+
+                # Trần 30 lần gửi có AI mỗi ngày toàn site
+                if mode == "ai" and decoded_files:
+                    site_hits = _DOC_CHECK_AI_SITE_DAILY.setdefault(today_vn, [])
+                    if len(site_hits) >= site_ai_limit:
+                        mode = "machine"
+                        mode_reason = "ai_limit"
+                    else:
+                        site_hits.append(now)
+                        ai_site_token_ts = now
+
+                # Ghi nhận 15/giờ
+                _DOC_CHECK_HOURLY_HITS.setdefault((actor_type, actor_key), []).append(now)
+
+                if sess_in:
+                    session_id = sess_in
+                    _DOC_CHECK_SESSIONS[session_id]["last_used_at"] = now
+                else:
+                    session_id = secrets.token_urlsafe(24)
+                    _DOC_CHECK_SESSIONS[session_id] = {
+                        "session_id": session_id,
+                        "actor_type": actor_type,
+                        "actor_key": actor_key,
+                        "mode": mode,
+                        "source_ids": [],
+                        "source_names": {},
+                        "files": [],
+                        "file_hashes": set(),
+                        "total_bytes": 0,
+                        "file_count": 0,
+                        "latest_rule_result": None,
+                        "turns": [],
+                        "created_at": now,
+                        "last_used_at": now,
+                    }
+
+                job_id = secrets.token_urlsafe(16)
+                _DOC_CHECK_JOBS[job_id] = {
+                    "job_id": job_id,
+                    "session_id": session_id,
+                    "status": "queued",
+                    "mode": mode,
+                    "modeReason": mode_reason,
+                    "uploadDone": 0,
+                    "uploadTotal": len(decoded_files) if mode == "ai" else 0,
+                    "created_at": now,
+                    "reserved_follow_ai_ts": reserved_follow_ai_ts,
+                }
+                _prune_doc_check_state_locked(now)
+
+            # Bàn giao Semaphore cho luồng nền; nếu không có tệp mới thì nhả ngay nếu có giữ
+            worker_for_bg = worker_slot_acquired if bool(decoded_files) else False
+            if not decoded_files and worker_slot_acquired:
+                _DOC_CHECK_WORKER_SEMAPHORE.release()
+                worker_slot_acquired = False
+
+            bg = threading.Thread(
+                target=_execute_doc_check_job_worker,
+                args=(
+                    job_id,
+                    session_id,
+                    actor_type,
+                    actor_key,
+                    identity,
+                    trade_type,
+                    notes,
+                    decoded_files,
+                    mode,
+                    mode_reason,
+                    today_vn,
+                    daily_token_ts,
+                    ai_site_token_ts,
+                    worker_for_bg,
+                ),
+                daemon=True,
+            )
+            bg.start()
+
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "jobId": job_id,
+                    "session": session_id,
+                    "remaining": remaining_after,
+                    "limit": limit_out,
+                    "loginRequired": False,
+                    "mode": mode,
+                    "modeReason": mode_reason,
+                },
+            )
+            return True
+        except Exception:
+            if need_local_slot and worker_slot_acquired:
+                _DOC_CHECK_WORKER_SEMAPHORE.release()
+            raise
 
     def _send_json(self, status_code: int, data: dict):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
