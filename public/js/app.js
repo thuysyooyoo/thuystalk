@@ -4440,8 +4440,8 @@
           </div>
           <div id="docCheckGuestNotice" class="doccheck-banner info" style="display:none;">
             <div>
-              <strong>Chế độ máy:</strong> Chưa đăng nhập: AI không đọc tệp của bạn; tệp chỉ kiểm trên máy rồi xóa ngay. Đăng nhập để AI đọc và nhận xét bộ chứng từ.
-              <div style="font-size:0.65rem; color:#7C2D12; margin-top:2px;">Bật cửa sổ bật lên khi bấm đăng nhập Google (nếu chuyển hướng trang, tệp đang chọn trong RAM sẽ được làm mới).</div>
+              Ảnh chụp và bản scan cần <strong>đăng nhập</strong> để AI đọc. Chưa đăng nhập, hệ thống chỉ kiểm tệp có chữ (PDF có chữ, Word, Excel).
+              <div style="font-size:0.66rem; color:#7C2D12; margin-top:2px;">Đăng nhập để có 10 lượt mỗi ngày (bật cửa sổ bật lên khi bấm đăng nhập Google; nếu chuyển hướng trang, tệp đang chọn trong RAM sẽ được làm mới).</div>
             </div>
             <div class="doccheck-banner-actions">
               <button type="button" id="docCheckGoogleLoginBtn" class="doccheck-mini-btn primary">Đăng nhập Google</button>
