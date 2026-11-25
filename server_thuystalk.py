@@ -2671,10 +2671,13 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
         if not consent:
             self._send_json(400, {"ok": False, "error": "Bạn cần tích đồng ý điều khoản gửi bộ chứng từ cho Thúy."})
             return
-        if consent_ver_raw is None or str(consent_ver_raw).strip() == "":
-            consent_ver_str = str(CURRENT_PRIVACY_CONSENT_VERSION)
-        else:
-            consent_ver_str = re.sub(r"[\r\n]+", "", str(consent_ver_raw).strip())[:32]
+        if consent_ver_raw is None or isinstance(consent_ver_raw, bool) or str(consent_ver_raw).strip() == "":
+            self._send_json(400, {"ok": False, "error": "Thiếu phiên bản điều khoản đồng ý (consentVersion)."})
+            return
+        consent_ver_str = re.sub(r"[\r\n]+", "", str(consent_ver_raw).strip())[:32]
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", consent_ver_str):
+            self._send_json(400, {"ok": False, "error": "Phiên bản điều khoản đồng ý không hợp lệ."})
+            return
 
         if not isinstance(files_in, list) or not files_in:
             self._send_json(400, {"ok": False, "error": "Vui lòng đính kèm ít nhất 1 tệp chứng từ."})

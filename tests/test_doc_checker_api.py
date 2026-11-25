@@ -353,14 +353,21 @@ class TestDocCheckerApi(unittest.TestCase):
              mock.patch.object(srv, "_get_smtp_config", return_value={"host": "smtp.test", "port": 465, "sender": "thuystalk.official@gmail.com", "app_password": "TEST_APP_PASS"}), \
              mock.patch.object(srv, "_open_smtp_connection", side_effect=lambda timeout=18: (_FakeSmtp(), "thuystalk.official@gmail.com")):
 
-            # 2. Thiếu đồng ý -> 400
+            # 2. Thiếu đồng ý hoặc thiếu consentVersion -> 400
             st, _ = self._req(
                 "POST",
                 "/api/doc-check/send",
-                {"name": "TEST Nguyen", "phone": "0901234567", "consent": False, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                {"name": "TEST Nguyen", "phone": "0901234567", "consent": False, "consentVersion": 2, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
                 headers={"Authorization": "Bearer TOK_S"},
             )
             self.assertEqual(st, 400)
+            st_nover, _ = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {"name": "TEST Nguyen", "phone": "0901234567", "consent": True, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st_nover, 400)
 
             # 3. Tạo phiên qua analyze để có hash khớp
             st, res_a = self._req(
@@ -419,7 +426,7 @@ class TestDocCheckerApi(unittest.TestCase):
             st, _ = self._req(
                 "POST",
                 "/api/doc-check/send",
-                {"name": "TEST 3", "phone": "0901234567", "consent": True, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                {"name": "TEST 3", "phone": "0901234567", "consent": True, "consentVersion": 2, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
                 headers={"Authorization": "Bearer TOK_S"},
             )
             self.assertEqual(st, 200)
