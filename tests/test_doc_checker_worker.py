@@ -271,6 +271,35 @@ class TestDocCheckerWorker(unittest.TestCase):
         self.assertEqual(results[1]["status"], "đọc được")
         self.assertEqual(results[1]["text"], "AFTER_RAM")
 
+    def test_pdf_bomb_resource_error_classified_as_too_complex(self):
+        """A9: lỗi cấp phát bộ nhớ của pdfminer / bom FlateDecode PDF phải ghi 'tệp quá phức tạp'."""
+        self.assertEqual(worker._classify_extract_exception(MemoryError()), "tệp quá phức tạp")
+        self.assertEqual(worker._classify_extract_exception(RuntimeError("Unable to allocate output buffer.")), "tệp quá phức tạp")
+
+        # Tạo PDF nhỏ nén FlateDecode 320 MB số 0 (chạm Job Object 512 MiB hoặc PdfminerException)
+        raw_zeros = b"0" * (260 * 1024 * 1024)
+        comp = zlib.compress(raw_zeros, level=9)
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n",
+            f"4 0 obj << /Length {len(comp)} /Filter /FlateDecode >> stream\n".encode("ascii") + comp + b"\nendstream\nendobj\n",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_pos = len(out)
+        out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        results = worker.run_worker_extract([{"filename": "TEST_pdf_bomb.pdf", "bytes": bytes(out)}], mode="machine")
+        self.assertEqual(results[0]["status"], "không đọc được")
+        self.assertEqual(results[0]["reason"], "tệp quá phức tạp")
+
 
 if __name__ == "__main__":
     unittest.main()

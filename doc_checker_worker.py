@@ -204,6 +204,36 @@ def _strip_image_exif(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
             return buf.getvalue(), ".webp"
 
 
+_RESOURCE_ERROR_KEYWORDS = (
+    "memory",
+    "allocate",
+    "output buffer",
+    "enomem",
+    "insufficient",
+    "overflow",
+    "recursion",
+    "too complex",
+)
+
+
+def _classify_extract_exception(exc: BaseException) -> str:
+    """Phân loại ngoại lệ giải nén/đọc tệp thành mật khẩu, quá phức tạp (OOM/tài nguyên) hoặc tệp hỏng."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        name = type(cur).__name__.lower()
+        if "password" in msg or "password" in name or "encrypt" in msg:
+            return _REASON_PASSWORD
+        if isinstance(cur, (MemoryError, OverflowError, RecursionError)) or any(
+            kw in name or kw in msg for kw in _RESOURCE_ERROR_KEYWORDS
+        ):
+            return _REASON_COMPLEX
+        cur = cur.__cause__ or cur.__context__
+    return _REASON_CORRUPT
+
+
 def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) -> dict:
     """Thực thi kiểm tra + trích văn bản/bảng hoặc làm sạch ảnh cho 1 tệp trong worker."""
     ext = Path(str(filename or "")).suffix.lower()
@@ -318,13 +348,11 @@ def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) 
                 "cleanExt": "",
             }
         except Exception as exc:
-            msg = str(exc).lower()
-            reason = _REASON_PASSWORD if ("password" in msg or "encrypt" in msg) else _REASON_CORRUPT
             return {
                 "filename": filename,
                 "ext": ext,
                 "status": "không đọc được",
-                "reason": reason,
+                "reason": _classify_extract_exception(exc),
                 "text": "",
                 "tables": [],
                 "isScan": False,
@@ -369,13 +397,11 @@ def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) 
                 "cleanExt": "",
             }
         except Exception as exc:
-            msg = str(exc).lower()
-            reason = _REASON_PASSWORD if ("password" in msg or "encrypt" in msg) else _REASON_CORRUPT
             return {
                 "filename": filename,
                 "ext": ext,
                 "status": "không đọc được",
-                "reason": reason,
+                "reason": _classify_extract_exception(exc),
                 "text": "",
                 "tables": [],
                 "isScan": False,
@@ -431,19 +457,11 @@ def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) 
                 "cleanExt": "",
             }
         except Exception as exc:
-            msg = str(exc).lower()
-            name = type(exc).__name__.lower()
-            if "password" in msg or "password" in name or "encrypt" in msg:
-                reason = _REASON_PASSWORD
-            elif "memory" in name or "memory" in msg:
-                reason = _REASON_COMPLEX
-            else:
-                reason = _REASON_CORRUPT
             return {
                 "filename": filename,
                 "ext": ext,
                 "status": "không đọc được",
-                "reason": reason,
+                "reason": _classify_extract_exception(exc),
                 "text": "",
                 "tables": [],
                 "isScan": False,
