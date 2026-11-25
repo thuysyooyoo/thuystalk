@@ -343,7 +343,20 @@ class TestDocCheckerNlm(unittest.TestCase):
                 self.assertEqual(deleted_chats, [(scenario, NB_UUID, expected_cid)])
 
     def test_delete_chat_history_requires_ok_stdout(self):
-        """A6 + B1: xử lý OK, OK_NOT_STORED (0 lượt) và STORED_NOT_DELETED (còn lượt) kèm mã RPC."""
+        """A6 + B1: kiểm cú pháp snippet + xử lý OK, OK_NOT_STORED (0 lượt) và STORED_NOT_DELETED (còn lượt) kèm mã RPC."""
+        import ast, inspect  # noqa: E402
+
+        captured_args = []
+
+        def _cap_runner(args, **kwargs):
+            captured_args.append(args)
+            return mock.Mock(returncode=0, stdout="OK_NOT_STORED\n", stderr="")
+
+        self.assertTrue(
+            nlm_mod.delete_chat_history_subprocess(NB_UUID, "CONV_0", python_exe="python", proc_runner=_cap_runner)
+        )
+        ast.parse(captured_args[0][2])
+
         res_false = nlm_mod.delete_chat_history_subprocess(
             NB_UUID,
             "CONV_1",

@@ -653,11 +653,11 @@ def delete_chat_history_subprocess(
         logger.warning("Khong tim thay Python cua notebooklm-mcp-cli de xoa phien chat.")
         return False
     snippet = (
-        "import re, sys; "
-        "from notebooklm_tools.cli.utils import get_client; "
-        "nb, conv = sys.argv[1], sys.argv[2]; "
-        "c = get_client(); "
-        "err_code = ''; "
+        "import re, sys\n"
+        "from notebooklm_tools.cli.utils import get_client\n"
+        "nb, conv = sys.argv[1], sys.argv[2]\n"
+        "c = get_client()\n"
+        "err_code = ''\n"
         "try:\n"
         "    res = c.delete_chat_history(nb, conv)\n"
         "    if res:\n"
