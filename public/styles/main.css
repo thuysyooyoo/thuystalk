@@ -4670,6 +4670,11 @@ body[data-page="home"] #notebook.notebook-section-home {
 }
 
 /* Kho E (Doc Check) inside floating AI popup */
+#privacyPolicyModal,
+#learnerAuthModal {
+  z-index: 1250;
+}
+
 .ai-vault-pill[data-vault-route="nb-doc-check"],
 .ai-popup-step1-pill[data-gate-vault="nb-doc-check"] {
   grid-column: 1 / -1;
