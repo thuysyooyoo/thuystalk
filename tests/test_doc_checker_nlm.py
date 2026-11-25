@@ -18,10 +18,19 @@ if str(ROOT_DIR) not in sys.path:
 
 import doc_checker_nlm as nlm_mod  # noqa: E402
 from scripts import xoa_so_c04  # noqa: E402
+from tests._nlm_guard import BlockedNlmSubprocessError, FAKE_KHO_E_UUID, install_nlm_subprocess_guard, uninstall_nlm_subprocess_guard  # noqa: E402
+
+
+def setUpModule():
+    install_nlm_subprocess_guard()
+
+
+def tearDownModule():
+    uninstall_nlm_subprocess_guard()
 
 
 KB_UUID_1 = "11111111-1111-1111-1111-111111111111"
-NB_UUID = "55daffe6-e4e2-4793-96af-f0b054a17592"
+NB_UUID = FAKE_KHO_E_UUID
 UP_UUID_1 = "22222222-2222-2222-2222-222222222222"
 UP_UUID_2 = "33333333-3333-3333-3333-333333333333"
 FOREIGN_UUID = "99999999-9999-9999-9999-999999999999"
@@ -398,6 +407,17 @@ class TestDocCheckerNlm(unittest.TestCase):
             proc_runner=lambda *a, **k: mock.Mock(returncode=0, stdout="OK\n", stderr=""),
         )
         self.assertTrue(res_ok)
+
+    def test_unmocked_nlm_subprocess_blocked_by_guard(self):
+        """C1: gọi nlm hoặc notebooklm-mcp-cli thật khi chưa mock phải bị chốt chặn BlockedNlmSubprocessError ngay."""
+        with self.assertRaises(BlockedNlmSubprocessError):
+            nlm_mod.default_nlm_runner(["nlm", "usage", "--json"])
+        with self.assertRaises(BlockedNlmSubprocessError):
+            nlm_mod.delete_chat_history_subprocess(
+                NB_UUID,
+                "CONV_GUARD",
+                python_exe=r"C:\fake\uv\tools\notebooklm-mcp-cli\Scripts\python.exe",
+            )
 
 
 if __name__ == "__main__":

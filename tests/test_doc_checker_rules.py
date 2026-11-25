@@ -17,6 +17,15 @@ if str(ROOT_DIR) not in sys.path:
 import openpyxl  # type: ignore
 
 import doc_checker_rules as rules  # noqa: E402
+from tests._nlm_guard import install_nlm_subprocess_guard, uninstall_nlm_subprocess_guard  # noqa: E402
+
+
+def setUpModule():
+    install_nlm_subprocess_guard()
+
+
+def tearDownModule():
+    uninstall_nlm_subprocess_guard()
 
 
 def _criteria_map(res: dict) -> dict[str, dict]:

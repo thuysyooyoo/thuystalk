@@ -18,6 +18,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import doc_checker_worker as worker  # noqa: E402
+from tests._nlm_guard import install_nlm_subprocess_guard, uninstall_nlm_subprocess_guard  # noqa: E402
+
+
+def setUpModule():
+    install_nlm_subprocess_guard()
+
+
+def tearDownModule():
+    uninstall_nlm_subprocess_guard()
 
 
 def _make_minimal_pdf(text: str) -> bytes:

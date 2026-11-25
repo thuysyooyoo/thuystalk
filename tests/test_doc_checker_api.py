@@ -22,6 +22,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import server_thuystalk as srv  # noqa: E402
+from tests._nlm_guard import FAKE_KHO_E_UUID, install_nlm_subprocess_guard, uninstall_nlm_subprocess_guard  # noqa: E402
+
+
+def setUpModule():
+    install_nlm_subprocess_guard()
+
+
+def tearDownModule():
+    uninstall_nlm_subprocess_guard()
 
 
 def _make_tiny_png() -> bytes:
@@ -115,7 +124,7 @@ class TestDocCheckerApi(unittest.TestCase):
         st_tr, _ = self._req("POST", "/api/parse-doc-training", {"filename": "a.txt"})
         self.assertEqual(st_tr, 404)
 
-        # Kho E isolation: 55daffe6... not in ALLOWED_NOTEBOOK_IDS, github.io kept in ALLOWED_ORIGINS
+        # Kho E isolation: id sổ Kho E thực và id sổ không thuộc Kho A–D không nằm trong ALLOWED_NOTEBOOK_IDS
         self.assertNotIn("55daffe6-e4e2-4793-96af-f0b054a17592", srv.ALLOWED_NOTEBOOK_IDS)
         self.assertIn("https://thuysyooyoo.github.io", srv.ALLOWED_ORIGINS)
         called_nb = []
@@ -126,12 +135,12 @@ class TestDocCheckerApi(unittest.TestCase):
 
         with mock.patch.object(srv, "_execute_notebook_job_worker", side_effect=_fake_nq_worker):
             st_nq, _ = self._req("POST", "/api/notebook-query", {
-                "notebook_id": "55daffe6-e4e2-4793-96af-f0b054a17592",
+                "notebook_id": FAKE_KHO_E_UUID,
                 "query": "TEST isolation Kho A fallback",
             })
             self.assertEqual(st_nq, 200)
             time.sleep(0.05)
-            self.assertEqual(called_nb, ["c3b76775-2095-4866-b634-139c71e0df40"])
+            self.assertEqual(called_nb, [next(iter(srv.ALLOWED_NOTEBOOK_IDS))])
 
         # Disallowed origin -> 403
         st, _ = self._req("GET", "/api/doc-check/quota", headers={"Origin": "https://evil.example.com"})
@@ -482,7 +491,7 @@ class TestDocCheckerApi(unittest.TestCase):
     def test_kho_e_ai_shares_quota_semaphore_and_pause_with_kho_ad(self):
         """A2: Kho E dùng chung _reserve_ai_quota_slot, _AI_SEMAPHORE, _AI_PAUSED_UNTIL và _is_nlm_quota_error."""
         fake_user = (True, 200, {"uid": "TEST_UID_A2", "email": "a2@example.com"}, "")
-        nb_uuid = "55daffe6-e4e2-4793-96af-f0b054a17592"
+        nb_uuid = FAKE_KHO_E_UUID
         kb_uuid = "11111111-1111-1111-1111-111111111111"
         up_uuid = "22222222-2222-2222-2222-222222222222"
         txt_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: TEST-A2\n").decode("ascii")
@@ -518,7 +527,8 @@ class TestDocCheckerApi(unittest.TestCase):
              mock.patch.object(srv, "WEB_DIR", Path(tmp_rt)), \
              mock.patch.dict(srv.os.environ, {"THUYSTALK_DOCCHECK_NOTEBOOK_ID": nb_uuid}, clear=False), \
              mock.patch("doc_checker_nlm.default_nlm_runner", side_effect=_fake_nlm_runner), \
-             mock.patch("doc_checker_nlm.delete_chat_history_subprocess", return_value=True):
+             mock.patch("doc_checker_nlm.delete_chat_history_subprocess", return_value=True), \
+             mock.patch.object(srv, "_fetch_nlm_reset_timestamp", side_effect=lambda now_ts: now_ts + 1800.0):
             # 1. Gửi tệp ở chế độ AI thành công -> giữ đúng 1 slot từ _reserve_ai_quota_slot
             st, r1 = self._req(
                 "POST",

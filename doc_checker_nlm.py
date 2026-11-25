@@ -669,13 +669,14 @@ def delete_chat_history_subprocess(
     notebook_id: str,
     conversation_id: str,
     python_exe: str | None = None,
-    proc_runner: Callable[..., Any] = subprocess.run,
+    proc_runner: Callable[..., Any] | None = None,
 ) -> bool:
     """
     Xóa phiên chat trên NotebookLM sau mỗi câu (R5-04).
     Nếu `delete_chat_history` báo lỗi (ví dụ RPC code 3 INVALID_ARGUMENT do `--new-conversation` không lưu),
     kiểm lại `get_conversation_turns`: 0 lượt -> `OK_NOT_STORED` (coi như thành công); còn lượt -> `STORED_NOT_DELETED` (cảnh báo).
     """
+    proc_runner = proc_runner or subprocess.run
     if not notebook_id or not conversation_id:
         return False
     py_path = python_exe or find_uv_nlm_python()
