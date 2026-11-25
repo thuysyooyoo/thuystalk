@@ -42,8 +42,11 @@ from pathlib import Path
 from google.auth.transport import requests as google_auth_requests
 from google.oauth2 import id_token as google_id_token
 
+import doc_checker_nlm
 import doc_checker_rules
 import doc_checker_worker
+
+build_doc_check_prompt = doc_checker_nlm.build_doc_check_prompt
 
 PORT = 8099
 WEB_DIR = Path(__file__).resolve().parent
@@ -1331,7 +1334,90 @@ def _check_doc_check_ai_availability(now: float) -> tuple[bool, str, float]:
     return True, "", 0.0
 
 
-_DOC_CHECK_AI_QUOTA_CHECKER = None
+def _default_doc_check_ai_quota_checker(_nb_id: str, now: float) -> tuple[bool, str, float]:
+    return doc_checker_nlm.check_nlm_usage_status(now=now, runtime_dir=WEB_DIR / "runtime")
+
+
+_DOC_CHECK_AI_QUOTA_CHECKER = _default_doc_check_ai_quota_checker
+
+
+def _default_doc_check_ai_stage_runner(
+    *,
+    job_id: str,
+    session_id: str,
+    actor_type: str,
+    actor_key: str,
+    identity: dict | None,
+    mode: str,
+    notes: str,
+    upload_items: list[tuple[str, str, bytes]],
+    rule_result: dict,
+    refund_fn,
+) -> dict:
+    with _DOC_CHECK_LOCK:
+        job = _DOC_CHECK_JOBS.get(job_id) or {}
+        reserved_ai_ts = job.get("reserved_follow_ai_ts")
+
+    own_reserved = False
+    if reserved_ai_ts is None and (mode != "ai" and notes):
+        ok_slot, _err_st, _err_p, new_ts = _reserve_ai_quota_slot(actor_type, actor_key, time.time())
+        if not ok_slot:
+            return {"aiStatus": "ai_limit", "analysis": "", "aiPausedUntil": time.time() + 1800.0}
+        reserved_ai_ts = new_ts
+        own_reserved = True
+
+    def _combined_refund():
+        refund_fn()
+        if reserved_ai_ts is not None:
+            _release_ai_quota_slot(actor_type, actor_key, reserved_ai_ts)
+
+    res = doc_checker_nlm.execute_doc_check_ai_stage(
+        job_id=job_id,
+        session_id=session_id,
+        mode=mode,
+        notes=notes,
+        upload_items=upload_items,
+        rule_result=rule_result,
+        identity=identity,
+        lock=_DOC_CHECK_LOCK,
+        jobs_map=_DOC_CHECK_JOBS,
+        sessions_map=_DOC_CHECK_SESSIONS,
+        in_flight_set=_IN_FLIGHT_SOURCE_IDS,
+        rebuild_active_fn=_rebuild_active_session_source_ids_locked,
+        refund_fn=_combined_refund,
+        base_postprocessor=postprocess_ai_answer,
+        runtime_dir=WEB_DIR / "runtime",
+    )
+    if res.get("aiStatus") != "done" and (own_reserved or reserved_ai_ts is not None):
+        _release_ai_quota_slot(actor_type, actor_key, reserved_ai_ts)
+    return res
+
+
+_DOC_CHECK_AI_STAGE_RUNNER = _default_doc_check_ai_stage_runner
+
+
+def _start_doc_check_cleanup_loop():
+    """Dọn thư mục tạm c04_nlm_* lúc khởi động và chạy bước dọn nguồn quá 7 ngày mỗi giờ (R4-08, R5-03)."""
+    doc_checker_nlm.cleanup_stale_temp_dirs()
+
+    def _get_active_ids() -> set[str]:
+        with _DOC_CHECK_LOCK:
+            _prune_doc_check_state_locked(time.time())
+            return set(_ACTIVE_SESSION_SOURCE_IDS)
+
+    def _loop():
+        while True:
+            nb_id = (os.environ.get("THUYSTALK_DOCCHECK_NOTEBOOK_ID") or "").strip()
+            if nb_id:
+                doc_checker_nlm.run_startup_and_hourly_cleanup(
+                    nb_id,
+                    get_active_ids_fn=_get_active_ids,
+                    runtime_dir=WEB_DIR / "runtime",
+                )
+            time.sleep(3600)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
 
 
 def _determine_doc_check_mode(identity: dict | None, bearer_token: str, now: float) -> dict:
@@ -2916,6 +3002,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.chdir(WEB_DIR)
+    _start_doc_check_cleanup_loop()
     url = f"http://localhost:{PORT}"
     smtp_cfg = _get_smtp_config()
     smtp_status_line = (
