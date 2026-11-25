@@ -18,6 +18,8 @@ __pycache__/
 *.log
 sent_emails/
 backend/password_resets.json
+kho_e/
+runtime/
 
 # Firebase & IDE Cache
 .firebase/

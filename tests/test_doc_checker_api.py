@@ -104,9 +104,29 @@ class TestDocCheckerApi(unittest.TestCase):
         self.fail(f"Job {job_id} did not finish within {timeout_s}s")
 
     def test_routes_cors_and_end_text_plain(self):
-        # Old route removed
+        # Old routes removed
         st, _ = self._req("POST", "/api/doc-check", {"files": []})
         self.assertEqual(st, 404)
+        st_tr, _ = self._req("POST", "/api/parse-doc-training", {"filename": "a.txt"})
+        self.assertEqual(st_tr, 404)
+
+        # Kho E isolation: 55daffe6... not in ALLOWED_NOTEBOOK_IDS, github.io kept in ALLOWED_ORIGINS
+        self.assertNotIn("55daffe6-e4e2-4793-96af-f0b054a17592", srv.ALLOWED_NOTEBOOK_IDS)
+        self.assertIn("https://thuysyooyoo.github.io", srv.ALLOWED_ORIGINS)
+        called_nb = []
+
+        def _fake_nq_worker(job_id, notebook_id, query, norm_query, actor_type, actor_key, reserved_ts):
+            called_nb.append(notebook_id)
+            srv._release_ai_quota_slot(actor_type, actor_key, reserved_ts)
+
+        with mock.patch.object(srv, "_execute_notebook_job_worker", side_effect=_fake_nq_worker):
+            st_nq, _ = self._req("POST", "/api/notebook-query", {
+                "notebook_id": "55daffe6-e4e2-4793-96af-f0b054a17592",
+                "query": "TEST isolation Kho A fallback",
+            })
+            self.assertEqual(st_nq, 200)
+            time.sleep(0.05)
+            self.assertEqual(called_nb, ["c3b76775-2095-4866-b634-139c71e0df40"])
 
         # Disallowed origin -> 403
         st, _ = self._req("GET", "/api/doc-check/quota", headers={"Origin": "https://evil.example.com"})
