@@ -26,6 +26,7 @@
     DOWNLOAD_DEDUP: "thuystalk_download_dedup_v1",
     REG_TRUST_UIDS: "thuystalk_reg_verified_uids_v1",
     GUEST_QUERY_COUNT: "thuystalk_guest_query_count_v4",
+    GUEST_DOCCHECK_COUNT: "thuystalk_guest_doccheck_count_v1",
     PROGRESS: "thuystalk_lesson_progress_v3",
     LEADS: "thuystalk_leads_ledger_v3",
     RATE_LIMIT: "thuystalk_rate_limit_v3",
@@ -1561,8 +1562,8 @@
       docs: {
         title: isEn ? "Shipping Document Check" : "Kiểm tra Bộ chứng từ",
         sub: isEn
-          ? "Upload Contract, Invoice, Packing List & B/L · AI cross-check & private send to Thuy"
-          : "Tải lên Hợp đồng, Invoice, Packing List & B/L · AI đối chiếu & gửi bảo mật tới Thúy"
+          ? "AI cross-check, only sent to Thuy when you choose"
+          : "AI đối chiếu, chỉ gửi Thúy khi bạn chọn"
       }
     };
     gridEl.querySelectorAll("[data-triage-key]").forEach((card) => {
@@ -4171,12 +4172,180 @@
       shortEn: "Vault D",
       titleVi: "Hàng Rủi Ro & Cửa Khẩu QĐ 31",
       titleEn: "High-Risk Cargo & Dec. 31"
+    },
+    {
+      routeId: "nb-doc-check",
+      tagVi: "KHO E · KIỂM TRA CHỨNG TỪ",
+      tagEn: "VAULT E · DOC CHECK",
+      shortVi: "Kho E",
+      shortEn: "Vault E",
+      titleVi: "Kiểm tra bộ chứng từ",
+      titleEn: "Document Set Check"
     }
   ];
 
   function initFloatingAiChatPopup() {
     if (document.getElementById("floatingAiChatFab")) return;
     let selectedRouteId = "";
+
+    const DOCCHECK_ROUTE_ID = "nb-doc-check";
+    const DOCCHECK_ALLOWED_EXT = new Set(["pdf", "xlsx", "docx", "txt", "jpg", "jpeg", "png", "webp"]);
+    const DOCCHECK_IMAGE_EXT = new Set(["jpg", "jpeg", "png", "webp"]);
+    const DOCCHECK_MAX_FILES = 8;
+    const DOCCHECK_MAX_FILE_BYTES = 5 * 1024 * 1024;
+    const DOCCHECK_MAX_TOTAL_BYTES = 14 * 1024 * 1024;
+    const DOCCHECK_MAX_NOTES = 500;
+
+    // Strictly kept in page JS memory only (never localStorage / sessionStorage / cookie)
+    const docCheckState = {
+      sessionId: "",
+      ownerUid: "",
+      sessionFilesCount: 0,
+      sessionTotalBytes: 0,
+      queuedFiles: [],
+      ramFiles: [],
+      uploadedSummaries: [],
+      uploadedWithAi: false,
+      lastMode: "machine",
+      modeReason: "",
+      quotaRemaining: null,
+      quotaLimit: null,
+      consentUpdateRequired: false,
+      consentDeferred: false,
+      aiPausedUntil: 0,
+      activeJobId: "",
+      isSubmitting: false,
+      pollTimer: null,
+      activeRuleBubbleEl: null,
+      renderedRuleForJobId: "",
+      renderedDoneForJobId: "",
+      lastRuleResult: null,
+      sendPanelOpen: false,
+      quotaFetchedOnce: false
+    };
+
+    const getDocFileExt = (fileName) => {
+      const m = String(fileName || "").toLowerCase().match(/\.([a-z0-9]+)$/);
+      return m ? m[1] : "";
+    };
+
+    const formatBytesShort = (bytes) => {
+      const b = Number(bytes) || 0;
+      if (b < 1024) return `${b} B`;
+      if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+      return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+    };
+
+    const isDocCheckLoggedIn = () => Boolean(state.learnerEmail && state.learnerUid);
+
+    const getDocCheckBearerToken = async (forceRefresh = false) => {
+      if (!isDocCheckLoggedIn()) return null;
+      if (window.ThuysTalkFirebase && typeof window.ThuysTalkFirebase.getIdToken === "function") {
+        try {
+          return await window.ThuysTalkFirebase.getIdToken(Boolean(forceRefresh));
+        } catch (e) {
+          return null;
+        }
+      }
+      return null;
+    };
+
+    const docCheckApiFetch = async (apiPath, options = {}, retry401 = true) => {
+      const url = getApiUrl(apiPath);
+      if (!url) {
+        const err = new Error("API_UNAVAILABLE");
+        err.code = "api_unavailable";
+        throw err;
+      }
+      const headers = Object.assign({}, options.headers || {});
+      const token = await getDocCheckBearerToken(false);
+      if (token) headers.Authorization = "Bearer " + token;
+      const resp = await fetch(url, { ...options, headers });
+      if (resp.status === 401 && retry401 && isDocCheckLoggedIn()) {
+        const freshToken = await getDocCheckBearerToken(true);
+        if (freshToken) {
+          headers.Authorization = "Bearer " + freshToken;
+          return fetch(url, { ...options, headers });
+        }
+      }
+      return resp;
+    };
+
+    const docCheckPostJsonXhr = (apiPath, payloadObj, onProgress) => {
+      const url = getApiUrl(apiPath);
+      if (!url) {
+        return Promise.reject(Object.assign(new Error("API_UNAVAILABLE"), { code: "api_unavailable" }));
+      }
+      const sendOnce = async (forceRefresh) => {
+        const token = await getDocCheckBearerToken(forceRefresh);
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", url, true);
+          xhr.setRequestHeader("Content-Type", "application/json");
+          if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
+          xhr.upload.onprogress = (evt) => {
+            if (evt && evt.lengthComputable && typeof onProgress === "function") {
+              const pct = Math.max(0, Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+              onProgress(pct);
+            }
+          };
+          xhr.onerror = () => reject(new Error("Lỗi kết nối tới máy chủ kiểm tra chứng từ."));
+          xhr.ontimeout = () => reject(new Error("Hết thời gian kết nối tải tệp lên máy chủ."));
+          xhr.timeout = 120000;
+          xhr.onload = () => {
+            let parsed = {};
+            try {
+              parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+            } catch (e) {
+              parsed = {};
+            }
+            resolve({ status: xhr.status, data: parsed });
+          };
+          xhr.send(JSON.stringify(payloadObj));
+        });
+      };
+      return sendOnce(false).then((res) => {
+        if (res.status === 401 && isDocCheckLoggedIn()) {
+          return sendOnce(true);
+        }
+        return res;
+      });
+    };
+
+    const fileToBase64 = (file) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || "");
+        const commaIdx = raw.indexOf(",");
+        resolve(commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw);
+      };
+      reader.onerror = () => reject(new Error(`Không đọc được tệp ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+    const formatDocCheckAiAnalysisHtml = (rawAnalysis) => {
+      const text = String(rawAnalysis || "").trim();
+      if (!text) return "";
+      const summaryMatch = text.match(/(?:^|\n)\s*(?:\*\*|#{1,4}\s*)?Tóm tắt\s*:\s*(?:\*\*)?/i);
+      if (summaryMatch && typeof summaryMatch.index === "number" && text.length > 2500) {
+        const bodyPart = text.slice(0, summaryMatch.index).trim();
+        const summaryPart = text.slice(summaryMatch.index + summaryMatch[0].length).trim();
+        if (summaryPart && bodyPart) {
+          const sumHtml = sanitizeRichHtml(formatAiResponseHtml(summaryPart));
+          const bodyHtml = sanitizeRichHtml(formatAiResponseHtml(bodyPart));
+          return (
+            `<div class="doccheck-summary-highlight">` +
+            `<div style="font-size:0.74rem; font-weight:900; color:var(--orange-700); margin-bottom:4px;">TÓM TẮT</div>` +
+            `${sumHtml}</div>` +
+            `<details class="doccheck-details-toggle">` +
+            `<summary>Xem chi tiết (${bodyPart.length.toLocaleString("vi-VN")} ký tự)</summary>` +
+            `<div style="margin-top:8px;">${bodyHtml}</div>` +
+            `</details>`
+          );
+        }
+      }
+      return sanitizeRichHtml(formatAiResponseHtml(text));
+    };
 
     const fab = document.createElement("button");
     fab.type = "button";
@@ -4193,7 +4362,7 @@
     modal.setAttribute("aria-modal", "true");
     modal.setAttribute("aria-hidden", "true");
     modal.innerHTML = `
-      <div class="ai-chat-popup-card">
+      <div class="ai-chat-popup-card" id="aiChatPopupCard">
         <div class="ai-popup-head">
           <div>
             <div class="ai-popup-title" id="aiPopupTitle"></div>
@@ -4208,9 +4377,82 @@
           <span class="ai-step-label" id="popupStep1Label"></span>
           <div class="ai-vault-grid" id="popupVaultGrid"></div>
         </div>
+        <div class="doccheck-popup-topbar" id="docCheckTopBar" style="display:none;">
+          <div class="doccheck-popup-controls">
+            <div class="doccheck-popup-controls-left">
+              <select id="docCheckTradeSelect" class="doccheck-trade-select" aria-label="Loại hình">
+                <option value="Nhập khẩu">Nhập khẩu</option>
+                <option value="Xuất khẩu">Xuất khẩu</option>
+                <option value="Chưa rõ">Chưa rõ</option>
+              </select>
+              <span id="docCheckQuotaBadge" class="doccheck-quota-badge">Đang kiểm tra hạn mức...</span>
+            </div>
+            <div class="doccheck-banner-actions">
+              <button type="button" id="docCheckOpenSendBtn" class="doccheck-mini-btn secondary" style="display:none;">Gửi Thúy</button>
+              <button type="button" id="docCheckNewSessionBtn" class="doccheck-new-btn">Bộ mới</button>
+            </div>
+          </div>
+          <div id="docCheckGuestNotice" class="doccheck-banner info" style="display:none;">
+            <div>
+              <strong>Chế độ máy:</strong> Chưa đăng nhập: AI không đọc tệp của bạn; tệp chỉ kiểm trên máy rồi xóa ngay. Đăng nhập để AI đọc và nhận xét bộ chứng từ.
+              <div style="font-size:0.65rem; color:#7C2D12; margin-top:2px;">Bật cửa sổ bật lên khi bấm đăng nhập Google (nếu chuyển hướng trang, tệp đang chọn trong RAM sẽ được làm mới).</div>
+            </div>
+            <div class="doccheck-banner-actions">
+              <button type="button" id="docCheckGoogleLoginBtn" class="doccheck-mini-btn primary">Đăng nhập Google</button>
+            </div>
+          </div>
+          <div id="docCheckConsentBanner" class="doccheck-banner consent" style="display:none;">
+            <div>
+              <strong>Cập nhật chính sách bảo mật (Điều 6):</strong> Cho phép AI xử lý tệp chứng từ tạm thời trên Google Cloud / NotebookLM (tự động xóa sau tối đa 7 ngày, không gửi thư khi bạn chưa bấm gửi).
+            </div>
+            <div class="doccheck-banner-actions">
+              <button type="button" id="docCheckConsentAgreeBtn" class="doccheck-mini-btn primary">Đồng ý</button>
+              <button type="button" id="docCheckConsentDeferBtn" class="doccheck-mini-btn secondary">Để sau, chỉ kiểm bằng máy</button>
+            </div>
+          </div>
+          <div id="docCheckAiReadyBanner" class="doccheck-banner ai-ready" style="display:none;">
+            <span>Đã sẵn sàng chế độ AI cho bộ tệp bạn vừa chọn trong bộ nhớ trang.</span>
+            <div class="doccheck-banner-actions">
+              <button type="button" id="docCheckRunAiBtn" class="doccheck-mini-btn primary">Cho AI đọc bộ này</button>
+            </div>
+          </div>
+        </div>
         <div class="ai-popup-msgs" id="popupChatMessages">
           <div class="chat-bubble chat-bubble-ai" id="popupWelcomeBubble">
             <div class="chat-msg-text"><p class="ai-chat-p" id="popupWelcomeText"></p></div>
+          </div>
+        </div>
+        <div class="ai-popup-msgs" id="docCheckPopupMessages" style="display:none;">
+          <div class="chat-bubble chat-bubble-ai" id="docCheckWelcomeBubble">
+            <div class="chat-msg-text">
+              <p class="ai-chat-p">Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · mỗi tệp ≤ 5 MB, tổng ≤ 14 MB) rồi bấm <strong>Gửi</strong> để kiểm tra đối chiếu 12 tiêu chí.</p>
+            </div>
+          </div>
+        </div>
+        <div id="docCheckSendPanel" class="doccheck-send-panel" style="display:none;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <strong style="font-size:0.78rem; color:var(--jade-900);">Gửi bộ chứng từ cho Thúy kiểm tra bảo mật</strong>
+            <button type="button" id="docCheckCloseSendBtn" class="doccheck-new-btn">Đóng</button>
+          </div>
+          <div id="docCheckSendLoginWarn" class="doccheck-banner info" style="display:none;">
+            <span>Vui lòng đăng nhập tài khoản Google đã xác thực email để gửi bộ chứng từ tới thuystalk.official@gmail.com.</span>
+            <button type="button" id="docCheckSendLoginBtn" class="doccheck-mini-btn primary">Đăng nhập Google</button>
+          </div>
+          <div id="docCheckSendFieldsWrap" style="display:flex; flex-direction:column; gap:7px;">
+            <div style="font-size:0.7rem; color:var(--ink-600);">Email tài khoản gửi: <strong id="docCheckSendAccountEmail">—</strong></div>
+            <div class="doccheck-send-grid">
+              <input type="text" id="docCheckSendName" class="doccheck-send-field" placeholder="Họ tên * (ít nhất 2 ký tự)" maxlength="120" />
+              <input type="tel" id="docCheckSendPhone" class="doccheck-send-field" placeholder="Số điện thoại / Zalo * (≥ 7 số)" maxlength="40" />
+            </div>
+            <textarea id="docCheckSendNotes" class="doccheck-send-field" rows="2" placeholder="Ghi chú thêm cho Thúy (không bắt buộc, tối đa 500 ký tự)" maxlength="500"></textarea>
+            <label style="display:flex; align-items:flex-start; gap:7px; font-size:0.71rem; color:var(--ink-800); line-height:1.38; cursor:pointer;">
+              <input type="checkbox" id="docCheckSendConsent" style="margin-top:2px; flex-shrink:0;" />
+              <span>Tôi đồng ý cho ThuysTalk gửi bộ chứng từ và kết quả đối chiếu của phiên này tới chuyên gia ThuysTalk (thuystalk.official@gmail.com) theo Chính sách bảo mật (phiên bản 2).</span>
+            </label>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+              <button type="button" id="docCheckSendCancelBtn" class="doccheck-mini-btn secondary">Hủy</button>
+              <button type="button" id="docCheckSendConfirmBtn" class="doccheck-mini-btn primary">Xác nhận gửi Thúy</button>
+            </div>
           </div>
         </div>
         <div class="ai-popup-input-row">
@@ -4219,7 +4461,14 @@
             <div class="ai-popup-step1-gate-title" id="popupStep1ReminderText"></div>
             <div class="ai-popup-step1-pills" id="popupStep1ReminderPills"></div>
           </div>
+          <div id="docCheckChipsWrap" class="doccheck-chips-wrap" style="display:none;"></div>
+          <div id="docCheckProgressWrap" class="doccheck-progress-wrap" style="display:none;">
+            <div class="doccheck-progress-bar"><div id="docCheckProgressFill" class="doccheck-progress-fill"></div></div>
+            <div id="docCheckProgressText" class="doccheck-progress-text">Đang chuẩn bị...</div>
+          </div>
           <div class="ai-popup-input-flex" id="popupInputFlex" style="display:none;">
+            <input type="file" id="docCheckPopupFileInput" multiple accept=".pdf,.xlsx,.docx,.txt,.jpg,.jpeg,.png,.webp" hidden />
+            <button type="button" id="docCheckAttachBtn" class="doccheck-attach-btn" style="display:none;">+ Tệp</button>
             <div class="ai-popup-textarea-wrap">
               <textarea id="popupAiQueryInput" class="ai-popup-textarea" rows="1" autocomplete="off"></textarea>
             </div>
@@ -4237,8 +4486,37 @@
     document.body.appendChild(fab);
     document.body.appendChild(modal);
 
+    const popupCard = document.getElementById("aiChatPopupCard");
+    const expandLink = document.getElementById("aiPopupExpandLink");
     const topicsWrap = document.getElementById("aiPopupTopicsWrap");
     const vaultGrid = document.getElementById("popupVaultGrid");
+    const popupChatMessagesEl = document.getElementById("popupChatMessages");
+    const docCheckMsgsEl = document.getElementById("docCheckPopupMessages");
+    const docCheckTopBar = document.getElementById("docCheckTopBar");
+    const docCheckTradeSelect = document.getElementById("docCheckTradeSelect");
+    const docCheckQuotaBadge = document.getElementById("docCheckQuotaBadge");
+    const docCheckGuestNotice = document.getElementById("docCheckGuestNotice");
+    const docCheckGoogleLoginBtn = document.getElementById("docCheckGoogleLoginBtn");
+    const docCheckConsentBanner = document.getElementById("docCheckConsentBanner");
+    const docCheckConsentAgreeBtn = document.getElementById("docCheckConsentAgreeBtn");
+    const docCheckConsentDeferBtn = document.getElementById("docCheckConsentDeferBtn");
+    const docCheckAiReadyBanner = document.getElementById("docCheckAiReadyBanner");
+    const docCheckRunAiBtn = document.getElementById("docCheckRunAiBtn");
+    const docCheckNewSessionBtn = document.getElementById("docCheckNewSessionBtn");
+    const docCheckOpenSendBtn = document.getElementById("docCheckOpenSendBtn");
+    const docCheckSendPanel = document.getElementById("docCheckSendPanel");
+    const docCheckCloseSendBtn = document.getElementById("docCheckCloseSendBtn");
+    const docCheckSendCancelBtn = document.getElementById("docCheckSendCancelBtn");
+    const docCheckSendConfirmBtn = document.getElementById("docCheckSendConfirmBtn");
+    const docCheckSendLoginWarn = document.getElementById("docCheckSendLoginWarn");
+    const docCheckSendLoginBtn = document.getElementById("docCheckSendLoginBtn");
+    const docCheckSendFieldsWrap = document.getElementById("docCheckSendFieldsWrap");
+    const docCheckChipsWrap = document.getElementById("docCheckChipsWrap");
+    const docCheckProgressWrap = document.getElementById("docCheckProgressWrap");
+    const docCheckProgressFill = document.getElementById("docCheckProgressFill");
+    const docCheckProgressText = document.getElementById("docCheckProgressText");
+    const docCheckFileInput = document.getElementById("docCheckPopupFileInput");
+    const docCheckAttachBtn = document.getElementById("docCheckAttachBtn");
     const popupInp = document.getElementById("popupAiQueryInput");
     const popupSendBtn = document.getElementById("popupAiSendBtn");
     const closeBtn = document.getElementById("aiChatPopupCloseBtn");
@@ -4250,10 +4528,619 @@
 
     bindAutoExpandTextarea(popupInp, 128, 38);
 
+    const isDocCheckSelected = () => selectedRouteId === DOCCHECK_ROUTE_ID;
+
+    const appendDocCheckBubble = (role, htmlBody) => {
+      if (!docCheckMsgsEl) return null;
+      const wrap = document.createElement("div");
+      wrap.className = `chat-bubble ${role === "user" ? "chat-bubble-user" : "chat-bubble-ai"}`;
+      const inner = document.createElement("div");
+      inner.className = "chat-msg-text";
+      inner.innerHTML = htmlBody;
+      wrap.appendChild(inner);
+      docCheckMsgsEl.appendChild(wrap);
+      docCheckMsgsEl.scrollTop = docCheckMsgsEl.scrollHeight;
+      return wrap;
+    };
+
+    const scrollDocCheckToBottom = () => {
+      if (docCheckMsgsEl) docCheckMsgsEl.scrollTop = docCheckMsgsEl.scrollHeight;
+    };
+
+    const setDocCheckProgress = (visible, pct = 0, text = "") => {
+      if (!docCheckProgressWrap) return;
+      docCheckProgressWrap.style.display = visible ? "flex" : "none";
+      if (docCheckProgressFill) docCheckProgressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      if (docCheckProgressText && text) docCheckProgressText.textContent = text;
+    };
+
+    const renderDocCheckChips = () => {
+      if (!docCheckChipsWrap) return;
+      const loggedIn = isDocCheckLoggedIn();
+      const showChips = isDocCheckSelected() && (docCheckState.queuedFiles.length > 0 || docCheckState.uploadedSummaries.length > 0);
+      docCheckChipsWrap.style.display = showChips ? "flex" : "none";
+      if (!showChips) {
+        docCheckChipsWrap.innerHTML = "";
+        return;
+      }
+      const queuedHtml = docCheckState.queuedFiles.map((f, idx) => {
+        const ext = getDocFileExt(f.name);
+        const isImg = DOCCHECK_IMAGE_EXT.has(ext);
+        const imgNote = !loggedIn && isImg ? `<span class="doccheck-file-chip-note">Ảnh cần đăng nhập để AI đọc</span>` : "";
+        return (
+          `<span class="doccheck-file-chip">` +
+          `<span class="doccheck-file-chip-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>` +
+          `<span>(${escapeHtml(formatBytesShort(f.size))})</span>` +
+          `${imgNote}` +
+          `<button type="button" class="doccheck-file-chip-rm" data-doccheck-rm="${idx}" aria-label="Xóa tệp">&times;</button>` +
+          `</span>`
+        );
+      }).join("");
+      const sentHtml = docCheckState.uploadedSummaries.map((u) => {
+        const imgNote = !loggedIn && u.isImage ? `<span class="doccheck-file-chip-note">Ảnh cần đăng nhập để AI đọc</span>` : "";
+        return (
+          `<span class="doccheck-file-chip" style="background:#F8FAFC; border-style:dashed;">` +
+          `<span class="doccheck-file-chip-name" title="${escapeHtml(u.name)}">${escapeHtml(u.name)}</span>` +
+          `<span>(${escapeHtml(formatBytesShort(u.size))} · trong phiên)</span>` +
+          `${imgNote}` +
+          `</span>`
+        );
+      }).join("");
+      docCheckChipsWrap.innerHTML = sentHtml + queuedHtml;
+      docCheckChipsWrap.querySelectorAll("[data-doccheck-rm]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = parseInt(btn.dataset.doccheckRm, 10);
+          if (!Number.isNaN(i)) {
+            docCheckState.queuedFiles.splice(i, 1);
+            renderDocCheckChips();
+            renderDocCheckTopState();
+          }
+        });
+      });
+    };
+
+    const renderDocCheckTopState = () => {
+      if (!isDocCheckSelected()) return;
+      const loggedIn = isDocCheckLoggedIn();
+      if (docCheckGuestNotice) {
+        docCheckGuestNotice.style.display = loggedIn ? "none" : "flex";
+      }
+      if (docCheckConsentBanner) {
+        const showConsent = loggedIn && docCheckState.consentUpdateRequired && !docCheckState.consentDeferred;
+        docCheckConsentBanner.style.display = showConsent ? "flex" : "none";
+      }
+      if (docCheckAiReadyBanner) {
+        const canAnalyzeWithAi =
+          loggedIn &&
+          docCheckState.lastMode === "ai" &&
+          !docCheckState.uploadedWithAi &&
+          (docCheckState.ramFiles.length > 0 || docCheckState.queuedFiles.length > 0);
+        docCheckAiReadyBanner.style.display = canAnalyzeWithAi ? "flex" : "none";
+      }
+      if (docCheckOpenSendBtn) {
+        const hasAnyFiles = docCheckState.ramFiles.length > 0 || docCheckState.queuedFiles.length > 0;
+        docCheckOpenSendBtn.style.display = hasAnyFiles ? "inline-flex" : "none";
+      }
+      if (docCheckQuotaBadge) {
+        if (!getApiUrl("/api/doc-check/quota")) {
+          docCheckQuotaBadge.textContent = "Chưa kết nối máy chủ API";
+        } else if (typeof docCheckState.quotaRemaining === "number" && typeof docCheckState.quotaLimit === "number") {
+          const modeLabel = docCheckState.lastMode === "ai" ? "Chế độ: AI" : "Chế độ: Máy";
+          docCheckQuotaBadge.textContent = `Còn ${docCheckState.quotaRemaining}/${docCheckState.quotaLimit} lượt · ${modeLabel}`;
+        } else {
+          docCheckQuotaBadge.textContent = loggedIn ? "Đã đăng nhập · Sẵn sàng" : "Khách: tối đa 2 lượt miễn phí/ngày";
+        }
+      }
+      if (docCheckSendPanel && docCheckSendPanel.style.display !== "none") {
+        syncDocCheckSendPanelState();
+      }
+    };
+
+    const fetchDocCheckQuota = async () => {
+      if (!getApiUrl("/api/doc-check/quota")) {
+        docCheckState.quotaRemaining = null;
+        docCheckState.quotaLimit = null;
+        renderDocCheckTopState();
+        return null;
+      }
+      try {
+        const resp = await docCheckApiFetch("/api/doc-check/quota", { method: "GET" });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data && data.ok) {
+          docCheckState.quotaFetchedOnce = true;
+          docCheckState.quotaRemaining = typeof data.remaining === "number" ? data.remaining : null;
+          docCheckState.quotaLimit = typeof data.limit === "number" ? data.limit : null;
+          docCheckState.lastMode = data.mode || "machine";
+          docCheckState.modeReason = data.modeReason || "";
+          docCheckState.consentUpdateRequired = Boolean(data.consentUpdateRequired);
+          docCheckState.aiPausedUntil = Number(data.aiPausedUntil || 0);
+          if (!isDocCheckLoggedIn() && typeof data.limit === "number" && typeof data.remaining === "number") {
+            try {
+              localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, String(Math.max(0, data.limit - data.remaining)));
+            } catch (e) {}
+          }
+          renderDocCheckTopState();
+          return data;
+        }
+      } catch (e) {
+        console.warn("doc-check quota warning:", e);
+      }
+      renderDocCheckTopState();
+      return null;
+    };
+
+    const syncDocCheckSendPanelState = () => {
+      const loggedIn = isDocCheckLoggedIn();
+      if (docCheckSendLoginWarn) docCheckSendLoginWarn.style.display = loggedIn ? "none" : "flex";
+      if (docCheckSendFieldsWrap) docCheckSendFieldsWrap.style.display = loggedIn ? "flex" : "none";
+      const emailEl = document.getElementById("docCheckSendAccountEmail");
+      if (emailEl) emailEl.textContent = loggedIn ? state.learnerEmail : "—";
+      const nameInp = document.getElementById("docCheckSendName");
+      if (nameInp && !nameInp.value && state.learnerName) nameInp.value = state.learnerName;
+    };
+
+    const triggerDocCheckGoogleLogin = async (btnEl) => {
+      if (!window.ThuysTalkFirebase || typeof window.ThuysTalkFirebase.loginLearnerWithGoogle !== "function") {
+        openLearnerAuthModal("login");
+        return;
+      }
+      const origText = btnEl ? btnEl.textContent : "";
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "Đang kết nối Google...";
+      }
+      activeAuthStep = "google_popup";
+      try {
+        const gRes = await window.ThuysTalkFirebase.loginLearnerWithGoogle();
+        if (gRes && gRes.redirected) return;
+        await handleGoogleLoginOutcome(gRes, false);
+        await fetchDocCheckQuota();
+      } catch (err) {
+        activeAuthStep = "";
+        const code = err && err.code ? err.code : "";
+        if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
+          showToast("Không thể đăng nhập bằng Google: " + (err && err.message ? err.message : err));
+        }
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = origText || "Đăng nhập Google";
+        }
+      }
+    };
+
+    const endDocCheckSessionOnServer = (sessId) => {
+      const id = String(sessId || "").trim();
+      if (!id) return;
+      const endUrl = getApiUrl("/api/doc-check/end");
+      if (!endUrl) return;
+      try {
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon(endUrl, JSON.stringify({ session: id }));
+          return;
+        }
+      } catch (e) {}
+      fetch(endUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ session: id }),
+        keepalive: true
+      }).catch(() => {});
+    };
+
+    const resetDocCheckSessionUi = (notifyServer = true) => {
+      if (docCheckState.pollTimer) {
+        window.clearTimeout(docCheckState.pollTimer);
+        docCheckState.pollTimer = null;
+      }
+      if (notifyServer && docCheckState.sessionId) {
+        endDocCheckSessionOnServer(docCheckState.sessionId);
+      }
+      docCheckState.sessionId = "";
+      docCheckState.ownerUid = "";
+      docCheckState.sessionFilesCount = 0;
+      docCheckState.sessionTotalBytes = 0;
+      docCheckState.queuedFiles = [];
+      docCheckState.ramFiles = [];
+      docCheckState.uploadedSummaries = [];
+      docCheckState.uploadedWithAi = false;
+      docCheckState.activeJobId = "";
+      docCheckState.isSubmitting = false;
+      docCheckState.activeRuleBubbleEl = null;
+      docCheckState.renderedRuleForJobId = "";
+      docCheckState.renderedDoneForJobId = "";
+      docCheckState.lastRuleResult = null;
+      docCheckState.sendPanelOpen = false;
+      if (docCheckFileInput) docCheckFileInput.value = "";
+      if (docCheckSendPanel) docCheckSendPanel.style.display = "none";
+      setDocCheckProgress(false, 0, "");
+      if (docCheckMsgsEl) {
+        docCheckMsgsEl.innerHTML =
+          `<div class="chat-bubble chat-bubble-ai">` +
+          `<div class="chat-msg-text"><p class="ai-chat-p">Đã mở bộ chứng từ mới. Chọn hoặc kéo thả tối đa 8 tệp (PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP) để kiểm tra.</p></div>` +
+          `</div>`;
+      }
+      renderDocCheckChips();
+      renderDocCheckTopState();
+    };
+
+    const addDocCheckFiles = (fileList) => {
+      const incoming = Array.from(fileList || []);
+      if (!incoming.length) return;
+      let existingTotal = docCheckState.sessionTotalBytes + docCheckState.queuedFiles.reduce((s, f) => s + (f.size || 0), 0);
+      let existingCount = docCheckState.sessionFilesCount + docCheckState.queuedFiles.length;
+      const skipped = [];
+      for (const f of incoming) {
+        const ext = getDocFileExt(f.name);
+        if (!DOCCHECK_ALLOWED_EXT.has(ext)) {
+          skipped.push(`${f.name}: định dạng không hỗ trợ`);
+          continue;
+        }
+        if ((f.size || 0) <= 0 || f.size > DOCCHECK_MAX_FILE_BYTES) {
+          skipped.push(`${f.name}: kích thước phải từ 1 B đến 5 MB`);
+          continue;
+        }
+        if (existingCount + 1 > DOCCHECK_MAX_FILES) {
+          skipped.push(`${f.name}: vượt tối đa 8 tệp trong một bộ`);
+          continue;
+        }
+        if (existingTotal + f.size > DOCCHECK_MAX_TOTAL_BYTES) {
+          skipped.push(`${f.name}: vượt giới hạn tổng 14 MB của một bộ`);
+          continue;
+        }
+        const dup = docCheckState.queuedFiles.some(
+          (q) => q.name === f.name && q.size === f.size && q.lastModified === f.lastModified
+        );
+        if (dup) continue;
+        docCheckState.queuedFiles.push(f);
+        existingCount += 1;
+        existingTotal += f.size;
+      }
+      if (skipped.length) {
+        showToast(skipped.slice(0, 2).join(" · "));
+      }
+      renderDocCheckChips();
+      renderDocCheckTopState();
+    };
+
+    const buildRuleResultHtml = (ruleResult, filesList) => {
+      const rr = ruleResult || {};
+      const files = Array.isArray(filesList) && filesList.length ? filesList : (rr.files || []);
+      const criteria = Array.isArray(rr.criteria) ? rr.criteria : [];
+      const missing = Array.isArray(rr.missingMandatoryDocs) ? rr.missingMandatoryDocs : [];
+      const manual = Array.isArray(rr.manualReviewItems) ? rr.manualReviewItems : [];
+
+      const statusBadgeClass = (st) => {
+        if (st === "khớp") return "ok";
+        if (st === "lệch" || st === "không đọc được") return "fail";
+        return "warn";
+      };
+
+      const filesHtml = files.length
+        ? `<ul style="margin:6px 0 8px 16px; padding:0; font-size:0.72rem;">${files.map((f) => {
+            const note = f.reason ? ` — ${escapeHtml(f.reason)}` : "";
+            return `<li><strong>${escapeHtml(f.filename || "")}</strong> (${escapeHtml(f.docTypeLabel || f.docType || "")}): <em>${escapeHtml(f.status || "")}</em>${note}</li>`;
+          }).join("")}</ul>`
+        : "";
+
+      const rowsHtml = criteria.map((row) => {
+        const perDoc = row && row.giaTriTheoChungTu && typeof row.giaTriTheoChungTu === "object"
+          ? Object.entries(row.giaTriTheoChungTu).map(([k, v]) => `<div><strong>${escapeHtml(k)}:</strong> ${escapeHtml(String(v || ""))}</div>`).join("")
+          : "";
+        const extraNote = [row.ghiChu, row.goiY].filter(Boolean).map((t) => escapeHtml(String(t))).join(" · ");
+        const canCu = row.canCu ? `<div style="color:var(--ink-500); font-size:0.66rem;">Căn cứ: ${escapeHtml(String(row.canCu))}</div>` : "";
+        return (
+          `<tr>` +
+          `<td><strong>${escapeHtml(row.tieuChi || row.maTruong || "")}</strong></td>` +
+          `<td><span class="doc-check-status-pill ${statusBadgeClass(row.trangThai)}">${escapeHtml(row.trangThai || "")}</span></td>` +
+          `<td>${perDoc}${extraNote ? `<div>${extraNote}</div>` : ""}${canCu}</td>` +
+          `</tr>`
+        );
+      }).join("");
+
+      const missingHtml = missing.length
+        ? `<div style="margin-top:8px; font-size:0.72rem;"><strong>Chứng từ cần bổ sung / lưu ý:</strong><ul style="margin:4px 0 0 16px; padding:0;">${missing.map((m) =>
+            `<li><strong>${escapeHtml(m.loaiChungTu || "")}</strong> (${escapeHtml(m.mucDo || "")})${m.goiY ? `: ${escapeHtml(m.goiY)}` : ""}</li>`
+          ).join("")}</ul></div>`
+        : "";
+
+      const manualHtml = manual.length
+        ? `<div style="margin-top:6px; font-size:0.7rem; color:var(--ink-600);"><strong>Phần cần tự kiểm / AI nhận xét thêm:</strong><ul style="margin:3px 0 0 16px; padding:0;">${manual.map((item) => `<li>${escapeHtml(String(item))}</li>`).join("")}</ul></div>`
+        : "";
+
+      const scanBanner = rr.scanNote
+        ? `<div class="doccheck-banner info" style="margin:6px 0;"><span>${escapeHtml(rr.scanNote)}</span></div>`
+        : "";
+
+      return (
+        `<div style="font-weight:800; color:var(--jade-900); margin-bottom:4px;">${escapeHtml(rr.summary || "Kết quả kiểm tra bằng máy (12 tiêu chí)")}</div>` +
+        `${scanBanner}${filesHtml}` +
+        `<div class="doc-check-table-wrap"><table class="doc-check-rule-table">` +
+        `<thead><tr><th>Tiêu chí</th><th>Trạng thái</th><th>Chi tiết đối chiếu</th></tr></thead>` +
+        `<tbody>${rowsHtml || `<tr><td colspan="3">Chưa có tiêu chí nào được chạy.</td></tr>`}</tbody>` +
+        `</table></div>` +
+        `${missingHtml}${manualHtml}` +
+        `<div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">` +
+        `<button type="button" class="doccheck-mini-btn secondary" data-doccheck-open-send="1">Gửi bộ chứng từ cho Thúy</button>` +
+        `</div>`
+      );
+    };
+
+    const bindRuleBubbleActions = (containerEl) => {
+      if (!containerEl) return;
+      containerEl.querySelectorAll("[data-doccheck-open-send]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          docCheckState.sendPanelOpen = true;
+          if (docCheckSendPanel) docCheckSendPanel.style.display = "flex";
+          syncDocCheckSendPanelState();
+          const nameInp = document.getElementById("docCheckSendName");
+          if (nameInp && isDocCheckLoggedIn()) nameInp.focus();
+        });
+      });
+    };
+
+    const appendDocCheckLoginPromptBubble = (message) => {
+      const b = appendDocCheckBubble(
+        "ai",
+        `<p class="ai-chat-p">${escapeHtml(message)}</p>` +
+        `<div style="margin-top:6px;"><button type="button" class="doccheck-mini-btn primary" data-doccheck-inline-login="1">Đăng nhập Google (10 lượt AI/ngày)</button></div>`
+      );
+      if (b) {
+        const btn = b.querySelector("[data-doccheck-inline-login]");
+        if (btn) btn.addEventListener("click", () => triggerDocCheckGoogleLogin(btn));
+      }
+    };
+
+    const pollDocCheckJob = async (jobId) => {
+      try {
+        const resp = await docCheckApiFetch(`/api/doc-check/job?id=${encodeURIComponent(jobId)}`, { method: "GET" });
+        const job = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setDocCheckProgress(false, 0, "");
+          docCheckState.isSubmitting = false;
+          appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml((job && job.error) || "Không kiểm tra được trạng thái xử lý.")}</p>`);
+          return;
+        }
+
+        const st = job.status || "queued";
+        if (st === "queued") setDocCheckProgress(true, 18, "Đang xếp hàng xử lý...");
+        else if (st === "extracting") setDocCheckProgress(true, 35, "Đang đọc cấu trúc chứng từ trên máy...");
+        else if (st === "rules_done") setDocCheckProgress(true, 55, "Đã có kết quả kiểm tra bằng máy...");
+        else if (st === "uploading") {
+          const doneN = Number(job.uploadDone || 0);
+          const totalN = Math.max(1, Number(job.uploadTotal || 1));
+          setDocCheckProgress(true, 55 + Math.round((doneN / totalN) * 25), `Đang nạp tài liệu cho AI (${doneN}/${totalN})...`);
+        } else if (st === "ai_running") {
+          setDocCheckProgress(true, 88, "AI đang phân tích và đối chiếu chứng từ...");
+        }
+
+        if (job.ruleResult && docCheckState.renderedRuleForJobId !== jobId) {
+          docCheckState.renderedRuleForJobId = jobId;
+          docCheckState.lastRuleResult = job.ruleResult;
+          const html = buildRuleResultHtml(job.ruleResult, job.files);
+          if (docCheckState.activeRuleBubbleEl) {
+            const inner = docCheckState.activeRuleBubbleEl.querySelector(".chat-msg-text");
+            if (inner) inner.innerHTML = html;
+            bindRuleBubbleActions(docCheckState.activeRuleBubbleEl);
+          } else {
+            const el = appendDocCheckBubble("ai", html);
+            docCheckState.activeRuleBubbleEl = el;
+            bindRuleBubbleActions(el);
+          }
+          scrollDocCheckToBottom();
+        }
+
+        if (st === "done") {
+          setDocCheckProgress(false, 100, "");
+          docCheckState.isSubmitting = false;
+          docCheckState.activeJobId = "";
+          if (docCheckState.renderedDoneForJobId === jobId) return;
+          docCheckState.renderedDoneForJobId = jobId;
+
+          if (typeof job.remaining === "number") docCheckState.quotaRemaining = job.remaining;
+          if (typeof job.limit === "number") docCheckState.quotaLimit = job.limit;
+          docCheckState.lastMode = job.mode || docCheckState.lastMode;
+          docCheckState.modeReason = job.modeReason || "";
+          if (job.aiPausedUntil) docCheckState.aiPausedUntil = Number(job.aiPausedUntil);
+
+          if (!isDocCheckLoggedIn() && !job.refunded && typeof job.limit === "number" && typeof job.remaining === "number") {
+            try {
+              localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, String(Math.max(0, job.limit - job.remaining)));
+            } catch (e) {}
+          }
+
+          if (job.refunded) {
+            appendDocCheckLoginPromptBubble(
+              "Ảnh chụp và bản scan cần đăng nhập để AI đọc. Lượt kiểm tra miễn phí của bạn đã được hoàn lại."
+            );
+          } else if (job.aiStatus === "done" && job.analysis) {
+            if (job.mode === "ai") docCheckState.uploadedWithAi = true;
+            const discHtml = job.disclaimer
+              ? `<p style="font-size:0.68rem; color:var(--ink-500); margin-top:8px; border-top:1px solid var(--ink-200); padding-top:6px;">${escapeHtml(job.disclaimer)}</p>`
+              : "";
+            appendDocCheckBubble("ai", formatDocCheckAiAnalysisHtml(job.analysis) + discHtml);
+          } else if (job.aiStatus === "ai_login" && !isDocCheckLoggedIn()) {
+            appendDocCheckLoginPromptBubble(
+              "Máy đã kiểm tra sơ bộ xong. Đăng nhập Google để AI đọc nội dung chi tiết, hình ảnh/scan và đối chiếu chuyên sâu."
+            );
+          } else if (job.aiStatus === "ai_consent") {
+            docCheckState.consentUpdateRequired = true;
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Bạn đang ở chế độ máy do chưa đồng ý Điều 6 Chính sách bảo mật mới. Bấm "Đồng ý" ở thanh trên nếu muốn AI phân tích trực tiếp.</p>`);
+          } else if (job.aiStatus === "ai_paused") {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Hệ thống AI đang tạm nghỉ để bảo vệ hạn mức. Đã trả đủ kết quả đối chiếu bằng máy ở trên.</p>`);
+          } else if (job.aiStatus === "ai_limit") {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Hôm nay đã hết lượt AI cho Kho E. Đã trả đầy đủ kết quả kiểm tra bằng máy ở trên.</p>`);
+          } else if (job.aiStatus === "ai_error") {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">AI tạm thời gián đoạn nên chưa trả nhận xét chi tiết (lượt AI không bị trừ nếu có tệp). Bạn có thể tham khảo kết quả kiểm tra bằng máy ở trên hoặc gửi bộ chứng từ cho Thúy.</p>`);
+          } else if (job.aiStatus === "ai_off") {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Tính năng AI Kho E đang tạm tắt. Đã hoàn tất kiểm tra bằng máy.</p>`);
+          }
+          renderDocCheckTopState();
+          return;
+        }
+
+        if (st === "error") {
+          setDocCheckProgress(false, 0, "");
+          docCheckState.isSubmitting = false;
+          docCheckState.activeJobId = "";
+          appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(job.error || "Đã xảy ra lỗi khi kiểm tra bộ chứng từ.")}</p>`);
+          fetchDocCheckQuota();
+          return;
+        }
+
+        docCheckState.pollTimer = window.setTimeout(() => pollDocCheckJob(jobId), 1200);
+      } catch (err) {
+        setDocCheckProgress(false, 0, "");
+        docCheckState.isSubmitting = false;
+        appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(err && err.message ? err.message : "Mất kết nối khi theo dõi kết quả.")}</p>`);
+      }
+    };
+
+    const submitDocCheckQuery = async (overrideFiles = null) => {
+      if (docCheckState.isSubmitting) {
+        showToast("Đang xử lý bộ chứng từ trước, vui lòng chờ giây lát.");
+        return;
+      }
+      const notesRaw = popupInp.value.trim();
+      if (notesRaw.length > DOCCHECK_MAX_NOTES) {
+        showToast(`Ghi chú/câu hỏi ở Kho E tối đa ${DOCCHECK_MAX_NOTES} ký tự.`);
+        popupInp.focus();
+        return;
+      }
+      const filesToSend = Array.isArray(overrideFiles) ? overrideFiles : docCheckState.queuedFiles.slice();
+      const hasSession = Boolean(docCheckState.sessionId);
+      if (!filesToSend.length && !hasSession) {
+        showToast("Vui lòng bấm + Tệp để chọn chứng từ (hoặc kéo thả tệp) trước khi kiểm tra.");
+        return;
+      }
+      if (!filesToSend.length && !notesRaw) {
+        showToast("Nhập câu hỏi tiếp theo hoặc bấm + Tệp để bổ sung chứng từ cho phiên này.");
+        popupInp.focus();
+        return;
+      }
+
+      docCheckState.isSubmitting = true;
+      docCheckState.activeRuleBubbleEl = null;
+      docCheckState.renderedRuleForJobId = "";
+      docCheckState.renderedDoneForJobId = "";
+      setDocCheckProgress(true, 8, filesToSend.length ? "Đang mã hóa tệp tải lên..." : "Đang gửi câu hỏi...");
+
+      const userSummary = [
+        filesToSend.length ? `Tệp (${filesToSend.length}): ${filesToSend.map((f) => f.name).join(", ")}` : "",
+        notesRaw ? notesRaw : ""
+      ].filter(Boolean).join("\n");
+      appendDocCheckBubble("user", `<p class="ai-chat-p">${escapeHtml(userSummary).replace(/\n/g, "<br />")}</p>`);
+      popupInp.value = "";
+      if (typeof popupInp.__resetTextareaHeight === "function") popupInp.__resetTextareaHeight();
+
+      try {
+        const encodedFiles = [];
+        for (const f of filesToSend) {
+          encodedFiles.push({
+            name: f.name,
+            contentBase64: await fileToBase64(f)
+          });
+        }
+        const payload = {
+          session: docCheckState.sessionId || null,
+          tradeType: docCheckTradeSelect ? docCheckTradeSelect.value : "Nhập khẩu",
+          notes: notesRaw,
+          consentProcessing: isDocCheckLoggedIn() && !docCheckState.consentDeferred && !docCheckState.consentUpdateRequired,
+          consentVersion: 2,
+          files: encodedFiles
+        };
+        const res = await docCheckPostJsonXhr("/api/doc-check/analyze", payload, (pct) => {
+          setDocCheckProgress(true, Math.max(12, Math.min(45, Math.round(pct * 0.45))), `Đang tải lên (${pct}%)...`);
+        });
+        const data = res.data || {};
+        if (res.status !== 200 || !data.ok) {
+          setDocCheckProgress(false, 0, "");
+          docCheckState.isSubmitting = false;
+          const code = data.error_code || "";
+          if (code === "doccheck_login_required") {
+            if (!isDocCheckLoggedIn()) {
+              try {
+                localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, "2");
+              } catch (e) {}
+            }
+            appendDocCheckLoginPromptBubble(
+              data.error || "Bạn đã dùng hết 2 lượt miễn phí hôm nay (tệp vẫn được giữ nguyên trong bộ nhớ trang). Đăng nhập Google để nhận 10 lượt AI mỗi ngày."
+            );
+          } else if (code === "session_expired") {
+            docCheckState.sessionId = "";
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Phiên đã kết thúc. Bấm Bộ mới và gửi lại tệp.</p>`);
+          } else if (code === "session_owner") {
+            docCheckState.sessionId = "";
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Phiên trước thuộc trạng thái tài khoản khác. Bấm Bộ mới hoặc gửi lại tệp để mở phiên mới.</p>`);
+          } else if (code === "session_full") {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(data.error || "Phiên đã đầy 8 tệp / 14 MB. Bấm Bộ mới để kiểm tra bộ khác.")}</p>`);
+          } else {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(data.error || "Không thể gửi yêu cầu kiểm tra chứng từ.")}</p>`);
+          }
+          fetchDocCheckQuota();
+          return;
+        }
+
+        docCheckState.sessionId = data.session || docCheckState.sessionId;
+        docCheckState.ownerUid = isDocCheckLoggedIn() ? state.learnerUid : "";
+        docCheckState.lastMode = data.mode || docCheckState.lastMode;
+        docCheckState.modeReason = data.modeReason || "";
+        if (typeof data.remaining === "number") docCheckState.quotaRemaining = data.remaining;
+        if (typeof data.limit === "number") docCheckState.quotaLimit = data.limit;
+
+        if (filesToSend.length) {
+          for (const f of filesToSend) {
+            const existsRam = docCheckState.ramFiles.some(
+              (r) => r.name === f.name && r.size === f.size && r.lastModified === f.lastModified
+            );
+            if (!existsRam) docCheckState.ramFiles.push(f);
+            docCheckState.sessionFilesCount += 1;
+            docCheckState.sessionTotalBytes += (f.size || 0);
+            docCheckState.uploadedSummaries.push({
+              name: f.name,
+              size: f.size || 0,
+              isImage: DOCCHECK_IMAGE_EXT.has(getDocFileExt(f.name))
+            });
+          }
+          docCheckState.queuedFiles = docCheckState.queuedFiles.filter(
+            (q) => !filesToSend.some((s) => s.name === q.name && s.size === q.size && s.lastModified === q.lastModified)
+          );
+          if (docCheckFileInput) docCheckFileInput.value = "";
+          if (docCheckState.lastMode === "ai") docCheckState.uploadedWithAi = true;
+        }
+        renderDocCheckChips();
+        renderDocCheckTopState();
+
+        docCheckState.activeJobId = data.jobId;
+        if (filesToSend.length && data.mode === "ai") {
+          docCheckState.activeRuleBubbleEl = appendDocCheckBubble("ai", `<p class="ai-chat-p"><em>Đang đọc tệp và chạy bảng đối chiếu bằng máy...</em></p>`);
+        }
+        pollDocCheckJob(data.jobId);
+      } catch (err) {
+        setDocCheckProgress(false, 0, "");
+        docCheckState.isSubmitting = false;
+        const msg = err && err.code === "api_unavailable"
+          ? "Chưa kết nối tới máy chủ API kiểm tra chứng từ."
+          : (err && err.message ? err.message : "Đã xảy ra lỗi khi gửi tệp.");
+        appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(msg)}</p>`);
+      }
+    };
+
     const syncInputLockUi = () => {
       const isEn = state.lang === "en";
       const meta = FLOATING_VAULT_META.find((v) => v.routeId === selectedRouteId);
       const hintRight = document.getElementById("popupInputHintRight");
+      const isDocE = isDocCheckSelected();
+      if (popupCard) popupCard.classList.toggle("is-doc-check", isDocE);
+      if (expandLink) expandLink.style.display = isDocE ? "none" : "";
+      if (docCheckTopBar) docCheckTopBar.style.display = isDocE ? "flex" : "none";
+      if (popupChatMessagesEl) popupChatMessagesEl.style.display = isDocE ? "none" : "flex";
+      if (docCheckMsgsEl) docCheckMsgsEl.style.display = isDocE ? "flex" : "none";
+      if (docCheckAttachBtn) docCheckAttachBtn.style.display = isDocE ? "inline-flex" : "none";
+      if (docCheckSendPanel && !isDocE) docCheckSendPanel.style.display = "none";
+      const guestWarn = document.getElementById("popupGuestQuotaWarning");
+      if (guestWarn && isDocE) guestWarn.style.display = "none";
+      renderDocCheckChips();
       if (!meta) {
         if (step1ReminderBox) step1ReminderBox.style.display = "flex";
         if (popupInputFlex) popupInputFlex.style.display = "none";
@@ -4284,32 +5171,52 @@
         if (popupInputHintRow) popupInputHintRow.style.display = "flex";
         popupInp.removeAttribute("readonly");
         popupInp.disabled = false;
-        popupInp.placeholder = isEn
-          ? `Step 2: Enter or paste a detailed question into ${shortLabel}...`
-          : `Bước 2: Nhập câu hỏi vào ${shortLabel} (có thể dán đoạn văn dài)...`;
-        if (hintRight) {
-          hintRight.textContent = isEn ? `${shortLabel} · Ready` : `${shortLabel} · Sẵn sàng`;
-          hintRight.style.color = "var(--jade-800)";
+        if (isDocE) {
+          popupInp.setAttribute("maxlength", String(DOCCHECK_MAX_NOTES));
+          popupInp.placeholder = isEn
+            ? "Optional note or follow-up question (max 500 chars)..."
+            : "Ghi chú hoặc câu hỏi về bộ chứng từ (tối đa 500 ký tự)...";
+          if (hintRight) {
+            hintRight.textContent = `${shortLabel} · Tối đa 8 tệp / 14 MB`;
+            hintRight.style.color = "var(--jade-800)";
+          }
+        } else {
+          popupInp.removeAttribute("maxlength");
+          popupInp.placeholder = isEn
+            ? `Step 2: Enter or paste a detailed question into ${shortLabel}...`
+            : `Bước 2: Nhập câu hỏi vào ${shortLabel} (có thể dán đoạn văn dài)...`;
+          if (hintRight) {
+            hintRight.textContent = isEn ? `${shortLabel} · Ready` : `${shortLabel} · Sẵn sàng`;
+            hintRight.style.color = "var(--jade-800)";
+          }
         }
       }
+      if (isDocE) renderDocCheckTopState();
     };
 
     const renderPopupCopyAndVaults = () => {
       const isEn = state.lang === "en";
-      setText("floatingAiFabLabel", isEn ? "Ask AI Customs (4 Vaults)" : "Hỏi AI Hải Quan (4 Kho)");
+      const isDocE = isDocCheckSelected();
+      setText("floatingAiFabLabel", isEn ? "Ask AI Customs (5 Vaults)" : "Hỏi AI Hải Quan (5 Kho)");
       setText("aiPopupTitle", isEn ? "ThuysTalk Legal & Customs AI Assistant" : "Trợ Lý AI Tra Cứu Pháp Lý Hải Quan");
-      setText("aiPopupSub", isEn ? "2-step lookup across 4 specialized vaults" : "Hỏi đáp 2 bước dựa trên 4 kho chuyên ngành");
+      setText("aiPopupSub", isEn ? "2-step lookup & doc check across 5 vaults" : "Hỏi đáp & kiểm tra chứng từ trên 5 kho chuyên ngành");
       setText("aiPopupExpandLink", isEn ? "Full page" : "Toàn trang");
-      setText("popupStep1Label", isEn ? "STEP 1 · PICK 1 OF 4 KNOWLEDGE VAULTS (REQUIRED)" : "BƯỚC 1 · CHỌN 1 TRONG 4 CHUYÊN ĐỀ KHO TRI THỨC (BẮT BUỘC)");
-      setText("popupStep2Label", isEn ? "STEP 2 · ENTER YOUR QUESTION" : "BƯỚC 2 · NHẬP CÂU HỎI ĐÚNG KHO ĐÃ CHỌN");
-      setText("popupInputHintLeft", isEn ? "Supports multi-line paste · Shift+Enter for new line" : "Hỗ trợ dán đoạn văn dài · Shift+Enter xuống dòng");
+      setText("popupStep1Label", isEn ? "STEP 1 · PICK 1 OF 5 VAULTS (REQUIRED)" : "BƯỚC 1 · CHỌN 1 TRONG 5 CHUYÊN ĐỀ KHO TRI THỨC (BẮT BUỘC)");
+      setText("popupStep2Label", isDocE
+        ? (isEn ? "STEP 2 · UPLOAD DOCUMENTS & OPTIONAL QUESTION" : "BƯỚC 2 · ĐÍNH KÈM BỘ CHỨNG TỪ & CÂU HỎI")
+        : (isEn ? "STEP 2 · ENTER YOUR QUESTION" : "BƯỚC 2 · NHẬP CÂU HỎI ĐÚNG KHO ĐÃ CHỌN"));
+      setText("popupInputHintLeft", isDocE
+        ? (isEn ? "PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · max 5 MB/file" : "Hỗ trợ PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · ≤ 5 MB/tệp")
+        : (isEn ? "Supports multi-line paste · Shift+Enter for new line" : "Hỗ trợ dán đoạn văn dài · Shift+Enter xuống dòng"));
       setText(
         "popupWelcomeText",
         isEn
-          ? "Hello! Tap 1 of the 4 knowledge vaults above (Step 1) before entering your question so AI retrieves exact regulations."
-          : "Xin chào! Vui lòng chạm chọn 1 trong 4 Kho tri thức ở Bước 1 phía trên trước khi nhập câu hỏi để AI tra đúng nguồn tài liệu."
+          ? "Hello! Tap 1 of the 5 vaults above (Step 1) before entering your question or checking shipping documents."
+          : "Xin chào! Vui lòng chạm chọn 1 trong 5 Kho tri thức ở Bước 1 phía trên trước khi nhập câu hỏi hoặc kiểm tra bộ chứng từ."
       );
-      if (popupSendBtn) popupSendBtn.textContent = isEn ? "Send" : "Gửi";
+      if (popupSendBtn) {
+        popupSendBtn.textContent = isDocE ? (isEn ? "Check" : "Kiểm tra") : (isEn ? "Send" : "Gửi");
+      }
       const discEl = document.getElementById("aiPopupDisclaimer");
       if (discEl) {
         discEl.innerHTML = isEn
@@ -4343,9 +5250,14 @@
       const meta = FLOATING_VAULT_META.find((v) => v.routeId === routeId);
       if (!meta) return;
       selectedRouteId = meta.routeId;
-      state.activeNotebookBranch = meta.routeId;
+      if (meta.routeId !== DOCCHECK_ROUTE_ID) {
+        state.activeNotebookBranch = meta.routeId;
+      }
       if (topicsWrap) topicsWrap.classList.remove("needs-pick");
       renderPopupCopyAndVaults();
+      if (meta.routeId === DOCCHECK_ROUTE_ID && !docCheckState.quotaFetchedOnce) {
+        fetchDocCheckQuota();
+      }
       if (shouldFocusInput) {
         popupInp.focus();
       }
@@ -4360,14 +5272,18 @@
       }
       showToast(
         state.lang === "en"
-          ? "Step 1: Please choose 1 of the 4 knowledge vaults above first."
-          : "Bước 1: Vui lòng chạm chọn 1 trong 4 kho tri thức phía trên trước khi nhập câu hỏi."
+          ? "Step 1: Please choose 1 of the 5 vaults above first."
+          : "Bước 1: Vui lòng chạm chọn 1 trong 5 kho tri thức phía trên trước khi nhập câu hỏi."
       );
     };
 
     const submitPopupAiQuery = async () => {
       if (!selectedRouteId) {
         flashVaultRequirement();
+        return;
+      }
+      if (isDocCheckSelected()) {
+        await submitDocCheckQuery();
         return;
       }
       const route = (window.THUYSTALK_NOTEBOOK_ROUTES || []).find((r) => r.id === selectedRouteId);
@@ -4392,6 +5308,7 @@
       if (preselectRouteId) selectPopupVault(preselectRouteId, true);
       modal.classList.add("open");
       modal.setAttribute("aria-hidden", "false");
+      if (isDocCheckSelected()) fetchDocCheckQuota();
       if (selectedRouteId) {
         window.setTimeout(() => popupInp.focus(), 80);
       }
@@ -4404,6 +5321,191 @@
 
     window.__thuystalkSyncPopupLang = renderPopupCopyAndVaults;
     window.__thuystalkOpenAiChatPopup = openAiChatPopup;
+    window.__thuystalkRefreshDocCheckAuth = () => {
+      if (isDocCheckSelected() && modal.classList.contains("open")) {
+        fetchDocCheckQuota();
+      } else {
+        docCheckState.quotaFetchedOnce = false;
+        renderDocCheckTopState();
+      }
+    };
+
+    if (docCheckAttachBtn && docCheckFileInput) {
+      docCheckAttachBtn.addEventListener("click", () => docCheckFileInput.click());
+      docCheckFileInput.addEventListener("change", () => {
+        if (docCheckFileInput.files && docCheckFileInput.files.length) {
+          addDocCheckFiles(docCheckFileInput.files);
+          docCheckFileInput.value = "";
+        }
+      });
+    }
+    if (popupCard) {
+      popupCard.addEventListener("dragover", (e) => {
+        if (!isDocCheckSelected()) return;
+        e.preventDefault();
+      });
+      popupCard.addEventListener("drop", (e) => {
+        if (!isDocCheckSelected()) return;
+        e.preventDefault();
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          addDocCheckFiles(e.dataTransfer.files);
+        }
+      });
+    }
+    if (docCheckNewSessionBtn) {
+      docCheckNewSessionBtn.addEventListener("click", () => resetDocCheckSessionUi(true));
+    }
+    if (docCheckGoogleLoginBtn) {
+      docCheckGoogleLoginBtn.addEventListener("click", () => triggerDocCheckGoogleLogin(docCheckGoogleLoginBtn));
+    }
+    if (docCheckSendLoginBtn) {
+      docCheckSendLoginBtn.addEventListener("click", () => triggerDocCheckGoogleLogin(docCheckSendLoginBtn));
+    }
+    if (docCheckConsentAgreeBtn) {
+      docCheckConsentAgreeBtn.addEventListener("click", async () => {
+        if (!window.ThuysTalkFirebase || typeof window.ThuysTalkFirebase.recordDocCheckConsent !== "function") {
+          showToast("Chức năng lưu đồng ý chưa sẵn sàng.");
+          return;
+        }
+        docCheckConsentAgreeBtn.disabled = true;
+        try {
+          const ok = await window.ThuysTalkFirebase.recordDocCheckConsent(2);
+          if (!ok) {
+            showToast("Không lưu được trạng thái đồng ý lên tài khoản.");
+            return;
+          }
+          docCheckState.consentDeferred = false;
+          docCheckState.consentUpdateRequired = false;
+          await fetchDocCheckQuota();
+          showToast("Đã cập nhật đồng ý Điều 6. Chế độ AI đã sẵn sàng.");
+        } finally {
+          docCheckConsentAgreeBtn.disabled = false;
+        }
+      });
+    }
+    if (docCheckConsentDeferBtn) {
+      docCheckConsentDeferBtn.addEventListener("click", () => {
+        docCheckState.consentDeferred = true;
+        docCheckState.lastMode = "machine";
+        renderDocCheckTopState();
+        showToast("Giữ chế độ kiểm tra bằng máy cho phiên này.");
+      });
+    }
+    if (docCheckRunAiBtn) {
+      docCheckRunAiBtn.addEventListener("click", async () => {
+        const combined = docCheckState.ramFiles.slice();
+        for (const q of docCheckState.queuedFiles) {
+          if (!combined.some((r) => r.name === q.name && r.size === q.size && r.lastModified === q.lastModified)) {
+            combined.push(q);
+          }
+        }
+        if (!combined.length) {
+          showToast("Không có tệp nào trong bộ nhớ để gửi AI.");
+          return;
+        }
+        if (docCheckState.sessionId) {
+          endDocCheckSessionOnServer(docCheckState.sessionId);
+          docCheckState.sessionId = "";
+          docCheckState.sessionFilesCount = 0;
+          docCheckState.sessionTotalBytes = 0;
+          docCheckState.uploadedSummaries = [];
+        }
+        await submitDocCheckQuery(combined);
+      });
+    }
+    if (docCheckOpenSendBtn) {
+      docCheckOpenSendBtn.addEventListener("click", () => {
+        docCheckState.sendPanelOpen = true;
+        if (docCheckSendPanel) docCheckSendPanel.style.display = "flex";
+        syncDocCheckSendPanelState();
+      });
+    }
+    if (docCheckCloseSendBtn) {
+      docCheckCloseSendBtn.addEventListener("click", () => {
+        docCheckState.sendPanelOpen = false;
+        if (docCheckSendPanel) docCheckSendPanel.style.display = "none";
+      });
+    }
+    if (docCheckSendCancelBtn) {
+      docCheckSendCancelBtn.addEventListener("click", () => {
+        docCheckState.sendPanelOpen = false;
+        if (docCheckSendPanel) docCheckSendPanel.style.display = "none";
+      });
+    }
+    if (docCheckSendConfirmBtn) {
+      docCheckSendConfirmBtn.addEventListener("click", async () => {
+        if (!isDocCheckLoggedIn()) {
+          syncDocCheckSendPanelState();
+          return;
+        }
+        const name = (document.getElementById("docCheckSendName")?.value || "").trim();
+        const phone = (document.getElementById("docCheckSendPhone")?.value || "").trim();
+        const notes = (document.getElementById("docCheckSendNotes")?.value || "").trim();
+        const consentChecked = Boolean(document.getElementById("docCheckSendConsent")?.checked);
+        if (name.length < 2 || phone.length < 7) {
+          showToast("Vui lòng nhập đầy đủ Họ tên (≥ 2 ký tự) và Số điện thoại / Zalo (≥ 7 số).");
+          return;
+        }
+        if (!consentChecked) {
+          showToast("Vui lòng tích đồng ý gửi bộ chứng từ tới chuyên gia ThuysTalk.");
+          return;
+        }
+        const sendFiles = docCheckState.ramFiles.slice();
+        for (const q of docCheckState.queuedFiles) {
+          if (!sendFiles.some((r) => r.name === q.name && r.size === q.size && r.lastModified === q.lastModified)) {
+            sendFiles.push(q);
+          }
+        }
+        if (!sendFiles.length) {
+          showToast("Không có tệp nào để gửi cho Thúy.");
+          return;
+        }
+        docCheckSendConfirmBtn.disabled = true;
+        docCheckSendConfirmBtn.textContent = "Đang gửi...";
+        try {
+          const encoded = [];
+          for (const f of sendFiles) {
+            encoded.push({ name: f.name, contentBase64: await fileToBase64(f) });
+          }
+          const resp = await docCheckApiFetch("/api/doc-check/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name,
+              phone,
+              notes,
+              consent: true,
+              consentVersion: 2,
+              session: docCheckState.sessionId || "",
+              files: encoded
+            })
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showToast((data && data.error) || "Không thể gửi bộ chứng từ lúc này.");
+            return;
+          }
+          if (docCheckSendPanel) docCheckSendPanel.style.display = "none";
+          docCheckState.sendPanelOpen = false;
+          const noteAttach = data.attachedSessionResults
+            ? "Đã gửi kèm bảng đối chiếu và nhận xét AI của phiên tới thuystalk.official@gmail.com."
+            : "Đã gửi bộ chứng từ tới thuystalk.official@gmail.com (không kèm kết quả phiên do tệp thay đổi hoặc phiên đã hết hạn).";
+          appendDocCheckBubble("ai", `<p class="ai-chat-p"><strong>Gửi thành công!</strong> ${escapeHtml(noteAttach)}</p>`);
+          showToast("Đã gửi bộ chứng từ bảo mật tới Thúy.");
+        } catch (err) {
+          showToast(err && err.message ? err.message : "Lỗi kết nối khi gửi bộ chứng từ.");
+        } finally {
+          docCheckSendConfirmBtn.disabled = false;
+          docCheckSendConfirmBtn.textContent = "Xác nhận gửi Thúy";
+        }
+      });
+    }
+
+    window.addEventListener("pagehide", () => {
+      if (docCheckState.sessionId) {
+        endDocCheckSessionOnServer(docCheckState.sessionId);
+      }
+    });
 
     fab.addEventListener("click", () => openAiChatPopup());
     if (closeBtn) closeBtn.addEventListener("click", closeAiChatPopup);
@@ -4442,9 +5544,28 @@
           openAiChatPopup();
         });
       }
+      const triageDocs = document.querySelector('.triage-card[data-triage-key="docs"]');
+      if (triageDocs) {
+        triageDocs.addEventListener("click", (e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+          e.preventDefault();
+          openAiChatPopup(DOCCHECK_ROUTE_ID);
+        });
+      }
     }
 
     renderPopupCopyAndVaults();
+
+    try {
+      const urlObj = new URL(window.location.href);
+      if (urlObj.searchParams.get("ai") === "doc-check") {
+        openAiChatPopup(DOCCHECK_ROUTE_ID);
+        urlObj.searchParams.delete("ai");
+        const cleanSearch = urlObj.searchParams.toString();
+        const nextUrl = urlObj.pathname + (cleanSearch ? "?" + cleanSearch : "") + (urlObj.hash || "");
+        window.history.replaceState(null, "", nextUrl);
+      }
+    } catch (e) {}
   }
 
   // ==========================================================================
@@ -7843,6 +8964,9 @@
         }
       }
     });
+    if (typeof window.__thuystalkRefreshDocCheckAuth === "function") {
+      window.__thuystalkRefreshDocCheckAuth();
+    }
   }
 
 
