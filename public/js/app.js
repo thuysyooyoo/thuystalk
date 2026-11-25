@@ -4265,6 +4265,25 @@
 
     const isDocCheckLoggedIn = () => Boolean(state.learnerEmail && state.learnerUid);
 
+    const getGuestDocCheckUsedCount = () => {
+      try {
+        const raw = parseInt(localStorage.getItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT) || "0", 10);
+        return Number.isFinite(raw) && raw > 0 ? raw : 0;
+      } catch (e) {
+        return 0;
+      }
+    };
+
+    const setGuestDocCheckUsedCountMonotonic = (nextVal) => {
+      const target = Math.max(getGuestDocCheckUsedCount(), Number(nextVal) || 0);
+      try {
+        localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, String(target));
+      } catch (e) {}
+      return target;
+    };
+
+    const incrementGuestDocCheckUsedCount = () => setGuestDocCheckUsedCountMonotonic(getGuestDocCheckUsedCount() + 1);
+
     const getDocCheckBearerToken = async (forceRefresh = false) => {
       if (!isDocCheckLoggedIn()) return null;
       if (window.ThuysTalkFirebase && typeof window.ThuysTalkFirebase.getIdToken === "function") {
@@ -4654,11 +4673,16 @@
       if (docCheckQuotaBadge) {
         if (!getApiUrl("/api/doc-check/quota")) {
           docCheckQuotaBadge.textContent = "Chưa kết nối máy chủ API";
+        } else if (!loggedIn) {
+          const localRem = Math.max(0, 2 - getGuestDocCheckUsedCount());
+          const serverRem = typeof docCheckState.quotaRemaining === "number" ? Math.max(0, docCheckState.quotaRemaining) : localRem;
+          const n = Math.min(localRem, serverRem);
+          docCheckQuotaBadge.textContent = `Còn ${n} lượt trước khi đăng nhập`;
         } else if (typeof docCheckState.quotaRemaining === "number" && typeof docCheckState.quotaLimit === "number") {
           const modeLabel = docCheckState.lastMode === "ai" ? "Chế độ: AI" : "Chế độ: Máy";
           docCheckQuotaBadge.textContent = `Còn ${docCheckState.quotaRemaining}/${docCheckState.quotaLimit} lượt · ${modeLabel}`;
         } else {
-          docCheckQuotaBadge.textContent = loggedIn ? "Đã đăng nhập · Sẵn sàng" : "Khách: tối đa 2 lượt miễn phí/ngày";
+          docCheckQuotaBadge.textContent = "Đã đăng nhập · Sẵn sàng";
         }
       }
       if (docCheckSendPanel && docCheckSendPanel.style.display !== "none") {
@@ -4684,11 +4708,6 @@
           docCheckState.modeReason = data.modeReason || "";
           docCheckState.consentUpdateRequired = Boolean(data.consentUpdateRequired);
           docCheckState.aiPausedUntil = Number(data.aiPausedUntil || 0);
-          if (!isDocCheckLoggedIn() && typeof data.limit === "number" && typeof data.remaining === "number") {
-            try {
-              localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, String(Math.max(0, data.limit - data.remaining)));
-            } catch (e) {}
-          }
           renderDocCheckTopState();
           return data;
         }
@@ -4973,10 +4992,8 @@
           docCheckState.modeReason = job.modeReason || "";
           if (job.aiPausedUntil) docCheckState.aiPausedUntil = Number(job.aiPausedUntil);
 
-          if (!isDocCheckLoggedIn() && !job.refunded && typeof job.limit === "number" && typeof job.remaining === "number") {
-            try {
-              localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, String(Math.max(0, job.limit - job.remaining)));
-            } catch (e) {}
+          if (!isDocCheckLoggedIn() && !job.refunded) {
+            incrementGuestDocCheckUsedCount();
           }
 
           if (job.refunded) {
@@ -5048,6 +5065,21 @@
         popupInp.focus();
         return;
       }
+      if (!isDocCheckLoggedIn() && getGuestDocCheckUsedCount() >= 2) {
+        if (filesToSend.length) {
+          for (const f of filesToSend) {
+            const existsRam = docCheckState.ramFiles.some(
+              (r) => r.name === f.name && r.size === f.size && r.lastModified === f.lastModified
+            );
+            if (!existsRam) docCheckState.ramFiles.push(f);
+          }
+        }
+        renderDocCheckTopState();
+        appendDocCheckLoginPromptBubble(
+          "Bạn đã dùng hết 2 lượt miễn phí trước khi đăng nhập (tệp đã chọn vẫn giữ trong bộ nhớ trang). Đăng nhập Google để nhận 10 lượt AI mỗi ngày."
+        );
+        return;
+      }
 
       docCheckState.isSubmitting = true;
       docCheckState.activeRuleBubbleEl = null;
@@ -5090,9 +5122,7 @@
           const code = data.error_code || "";
           if (code === "doccheck_login_required") {
             if (!isDocCheckLoggedIn()) {
-              try {
-                localStorage.setItem(STORAGE_KEYS.GUEST_DOCCHECK_COUNT, "2");
-              } catch (e) {}
+              setGuestDocCheckUsedCountMonotonic(2);
             }
             appendDocCheckLoginPromptBubble(
               data.error || "Bạn đã dùng hết 2 lượt miễn phí hôm nay (tệp vẫn được giữ nguyên trong bộ nhớ trang). Đăng nhập Google để nhận 10 lượt AI mỗi ngày."
