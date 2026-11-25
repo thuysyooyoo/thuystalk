@@ -4500,7 +4500,7 @@
             <textarea id="docCheckSendNotes" class="doccheck-send-field" rows="2" placeholder="Ghi chú thêm cho Thúy (không bắt buộc, tối đa 500 ký tự)" maxlength="500"></textarea>
             <label style="display:flex; align-items:flex-start; gap:7px; font-size:0.71rem; color:var(--ink-800); line-height:1.38; cursor:pointer;">
               <input type="checkbox" id="docCheckSendConsent" style="margin-top:2px; flex-shrink:0;" />
-              <span>Tôi đồng ý cho ThuysTalk gửi bộ chứng từ và kết quả đối chiếu của phiên này tới chuyên gia ThuysTalk (thuystalk.official@gmail.com) theo Chính sách bảo mật (phiên bản 2).</span>
+              <span>Tôi đồng ý gửi các tệp gốc, kết quả đối chiếu và nhận xét AI (nếu có) tới hộp thư thuystalk.official@gmail.com của Thúy để Thúy xem và liên hệ tư vấn. Thư được giữ tối đa 30 ngày rồi xóa; tôi có thể yêu cầu xóa sớm qua email trên hoặc Zalo 0767.648.862.</span>
             </label>
             <div style="display:flex; justify-content:flex-end; gap:8px;">
               <button type="button" id="docCheckSendCancelBtn" class="doccheck-mini-btn secondary">Hủy</button>
