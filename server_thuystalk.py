@@ -1044,10 +1044,14 @@ def _fetch_learner_consent_version(uid: str, bearer_token: str) -> tuple[bool, i
 
 
 def _check_doc_check_ai_availability(now: float) -> tuple[bool, str, float]:
-    """Kiểm tra cấu hình sổ Card 04, tệp tạm dừng và hạn mức NLM (Commit 4 mở rộng đầy đủ)."""
+    """Kiểm tra cấu hình sổ Card 04, khóa tạm nghỉ chung _AI_PAUSED_UNTIL, tệp tạm dừng và hạn mức NLM."""
     nb_id = (os.environ.get("THUYSTALK_DOCCHECK_NOTEBOOK_ID") or "").strip()
     if not nb_id:
         return False, "ai_off", 0.0
+    with _AI_LOCK:
+        paused_global = _AI_PAUSED_UNTIL
+    if now < paused_global:
+        return False, "ai_paused", paused_global
     pause_file = WEB_DIR / "runtime" / "c04_ai_paused.json"
     if pause_file.exists():
         return False, "ai_paused", now + 3600.0
@@ -1056,6 +1060,15 @@ def _check_doc_check_ai_availability(now: float) -> tuple[bool, str, float]:
     if callable(_DOC_CHECK_AI_QUOTA_CHECKER):
         return _DOC_CHECK_AI_QUOTA_CHECKER(nb_id, now)
     return True, "", 0.0
+
+
+def _trigger_c04_nlm_quota_pause(now: float) -> float:
+    """Đặt _AI_PAUSED_UNTIL chung (giống Kho A–D) khi Kho E gặp lỗi hạn mức NLM."""
+    global _AI_PAUSED_UNTIL
+    reset_ts = _fetch_nlm_reset_timestamp(now)
+    with _AI_LOCK:
+        _AI_PAUSED_UNTIL = max(_AI_PAUSED_UNTIL, reset_ts)
+        return _AI_PAUSED_UNTIL
 
 
 def _default_doc_check_ai_quota_checker(_nb_id: str, now: float) -> tuple[bool, str, float]:
@@ -1080,20 +1093,31 @@ def _default_doc_check_ai_stage_runner(
 ) -> dict:
     with _DOC_CHECK_LOCK:
         job = _DOC_CHECK_JOBS.get(job_id) or {}
-        reserved_ai_ts = job.get("reserved_follow_ai_ts")
+        reserved_ai_ts = job.pop("reserved_follow_ai_ts", None)
 
-    own_reserved = False
-    if reserved_ai_ts is None and (mode != "ai" and notes):
-        ok_slot, _err_st, _err_p, new_ts = _reserve_ai_quota_slot(actor_type, actor_key, time.time())
+    if reserved_ai_ts is None:
+        ok_slot, err_st, err_p, new_ts = _reserve_ai_quota_slot(actor_type, actor_key, time.time())
         if not ok_slot:
-            return {"aiStatus": "ai_limit", "analysis": "", "aiPausedUntil": time.time() + 1800.0}
+            refund_fn()
+            is_quota = (err_p or {}).get("error_code") == "ai_quota"
+            return {
+                "aiStatus": "ai_paused" if is_quota else "ai_limit",
+                "analysis": "",
+                "aiPausedUntil": float((err_p or {}).get("paused_until") or (time.time() + 1800.0)),
+            }
         reserved_ai_ts = new_ts
-        own_reserved = True
+
+    ai_slot_released = False
+
+    def _release_ai_slot_once():
+        nonlocal ai_slot_released
+        if reserved_ai_ts is not None and not ai_slot_released:
+            ai_slot_released = True
+            _release_ai_quota_slot(actor_type, actor_key, reserved_ai_ts)
 
     def _combined_refund():
         refund_fn()
-        if reserved_ai_ts is not None:
-            _release_ai_quota_slot(actor_type, actor_key, reserved_ai_ts)
+        _release_ai_slot_once()
 
     res = doc_checker_nlm.execute_doc_check_ai_stage(
         job_id=job_id,
@@ -1111,9 +1135,12 @@ def _default_doc_check_ai_stage_runner(
         refund_fn=_combined_refund,
         base_postprocessor=postprocess_ai_answer,
         runtime_dir=WEB_DIR / "runtime",
+        ai_semaphore=_AI_SEMAPHORE,
+        quota_error_detector=_is_nlm_quota_error,
+        on_quota_error=_trigger_c04_nlm_quota_pause,
     )
-    if res.get("aiStatus") != "done" and (own_reserved or reserved_ai_ts is not None):
-        _release_ai_quota_slot(actor_type, actor_key, reserved_ai_ts)
+    if res.get("aiStatus") != "done":
+        _release_ai_slot_once()
     return res
 
 
@@ -1363,8 +1390,8 @@ def _execute_doc_check_job_worker(
 
         # Xác định có cần chạy bước AI hay không:
         # - Chế độ AI: luôn chạy nếu có tệp mới hoặc câu hỏi
-        # - Chế độ máy: CHỈ chạy nếu khách có nhập notes (hỏi từ KB_), không gửi nội dung tệp của họ
-        should_run_ai = (mode == "ai") or (mode == "machine" and bool(notes))
+        # - Chế độ máy: CHỈ chạy nếu khách có nhập notes (hỏi từ KB_) và AI không tắt/tạm nghỉ/hết hạn mức
+        should_run_ai = (mode == "ai") or (mode == "machine" and bool(notes) and mode_reason not in ("ai_off", "ai_paused", "ai_limit"))
         ai_status = mode_reason or ("ai_login" if not identity else "ai_done")
         ai_analysis = ""
         ai_paused_until = 0.0
@@ -1385,10 +1412,15 @@ def _execute_doc_check_job_worker(
             ai_status = ai_out.get("aiStatus", "done")
             ai_analysis = ai_out.get("analysis", "")
             ai_paused_until = float(ai_out.get("aiPausedUntil") or 0.0)
-        elif should_run_ai and not callable(_DOC_CHECK_AI_STAGE_RUNNER):
-            ai_status = mode_reason or "ai_off"
         else:
-            if not identity:
+            with _DOC_CHECK_LOCK:
+                job = _DOC_CHECK_JOBS.get(job_id) or {}
+                unspent_ai_ts = job.pop("reserved_follow_ai_ts", None)
+            if unspent_ai_ts is not None:
+                _release_ai_quota_slot(actor_type, actor_key, unspent_ai_ts)
+            if should_run_ai and not callable(_DOC_CHECK_AI_STAGE_RUNNER):
+                ai_status = mode_reason or "ai_off"
+            elif not identity:
                 ai_status = "ai_login"
             elif mode_reason == "consent":
                 ai_status = "ai_consent"
@@ -1416,6 +1448,11 @@ def _execute_doc_check_job_worker(
                 )
     except Exception as exc:
         _refund_doc_check_daily_turn(actor_type, actor_key, day_key, daily_token_ts, ai_site_token_ts)
+        with _DOC_CHECK_LOCK:
+            job = _DOC_CHECK_JOBS.get(job_id) or {}
+            unspent_ai_ts = job.pop("reserved_follow_ai_ts", None)
+        if unspent_ai_ts is not None:
+            _release_ai_quota_slot(actor_type, actor_key, unspent_ai_ts)
         print(f"[DOC_CHECK JOB ERROR] job={job_id[:8]} err={type(exc).__name__}", flush=True)
         with _DOC_CHECK_LOCK:
             job = _DOC_CHECK_JOBS.get(job_id)
@@ -2438,13 +2475,23 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                         )
                         return False
 
-            # Với user đã đăng nhập gửi câu hỏi tiếp 0 tệp -> đi qua _reserve_ai_quota_slot nếu AI sẵn sàng
+            # Mọi câu hỏi AI (gửi tệp chế độ AI, hỏi tiếp, hay hỏi KB_ khi có sổ) đều giữ 1 chỗ từ _reserve_ai_quota_slot
             reserved_follow_ai_ts = None
-            if actor_type == "user" and not decoded_files and notes and mode_reason not in ("ai_off", "ai_paused"):
-                ok_q, err_q_st, err_q_payload, reserved_follow_ai_ts = _reserve_ai_quota_slot("user", actor_key, now)
+            need_ai_slot = (mode == "ai") or (
+                bool(notes)
+                and mode_reason not in ("ai_off", "ai_paused", "ai_limit")
+                and _check_doc_check_ai_availability(now)[0]
+            )
+            if need_ai_slot:
+                ok_q, err_q_st, err_q_payload, reserved_follow_ai_ts = _reserve_ai_quota_slot(actor_type, actor_key, now)
                 if not ok_q:
-                    self._send_json(err_q_st, err_q_payload)
-                    return False
+                    if not decoded_files:
+                        self._send_json(err_q_st, err_q_payload)
+                        return False
+                    # Nếu có tệp đi kèm -> hạ về chế độ máy để vẫn trả bảng đối chiếu D-03, không gọi AI
+                    mode = "machine"
+                    mode_reason = "ai_paused" if (err_q_payload or {}).get("error_code") == "ai_quota" else "ai_limit"
+                    reserved_follow_ai_ts = None
 
             daily_token_ts = None
             ai_site_token_ts = None
@@ -2459,7 +2506,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                     g_hits = g_bucket.setdefault(actor_key, [])
                     if len(g_hits) >= guest_limit:
                         if reserved_follow_ai_ts is not None:
-                            _release_ai_quota_slot("user", actor_key, reserved_follow_ai_ts)
+                            _release_ai_quota_slot(actor_type, actor_key, reserved_follow_ai_ts)
                         self._send_json(
                             429,
                             {
@@ -2482,7 +2529,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                     if decoded_files:
                         if len(u_hits) >= user_limit:
                             if reserved_follow_ai_ts is not None:
-                                _release_ai_quota_slot("user", actor_key, reserved_follow_ai_ts)
+                                _release_ai_quota_slot(actor_type, actor_key, reserved_follow_ai_ts)
                             reset_hhmm = _format_vn_hh_mm(_next_vn_midnight_ts(now))
                             self._send_json(
                                 429,
@@ -2507,6 +2554,9 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                     if len(site_hits) >= site_ai_limit:
                         mode = "machine"
                         mode_reason = "ai_limit"
+                        if reserved_follow_ai_ts is not None:
+                            _release_ai_quota_slot(actor_type, actor_key, reserved_follow_ai_ts)
+                            reserved_follow_ai_ts = None
                     else:
                         site_hits.append(now)
                         ai_site_token_ts = now

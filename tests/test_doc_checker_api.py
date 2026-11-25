@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -63,6 +64,10 @@ class TestDocCheckerApi(unittest.TestCase):
             srv._AI_IP_SENDS.clear()
             srv._AI_GLOBAL_HOURLY_SENDS.clear()
             srv._AI_GLOBAL_DAILY_SENDS.clear()
+            srv._AI_PAUSED_UNTIL = 0.0
+        with srv.doc_checker_nlm._NLM_CACHE_LOCK:
+            srv.doc_checker_nlm._USAGE_CACHE.update({"fetched_at": 0.0, "result": None})
+            srv.doc_checker_nlm._SOURCE_LIST_CACHE.update({"notebook_id": "", "fetched_at": 0.0, "items": []})
 
     def _req(self, method: str, path: str, body: bytes | str | dict | None = None, headers: dict | None = None):
         hdrs = {"Origin": "http://localhost:8099"}
@@ -466,6 +471,120 @@ class TestDocCheckerApi(unittest.TestCase):
         self.assertTrue(srv._DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False))
         srv._DOC_CHECK_WORKER_SEMAPHORE.release()
         srv._DOC_CHECK_WORKER_SEMAPHORE.release()
+
+    def test_kho_e_ai_shares_quota_semaphore_and_pause_with_kho_ad(self):
+        """A2: Kho E dùng chung _reserve_ai_quota_slot, _AI_SEMAPHORE, _AI_PAUSED_UNTIL và _is_nlm_quota_error."""
+        fake_user = (True, 200, {"uid": "TEST_UID_A2", "email": "a2@example.com"}, "")
+        nb_uuid = "55daffe6-e4e2-4793-96af-f0b054a17592"
+        kb_uuid = "11111111-1111-1111-1111-111111111111"
+        up_uuid = "22222222-2222-2222-2222-222222222222"
+        txt_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: TEST-A2\n").decode("ascii")
+
+        query_behavior = {"mode": "ok"}
+
+        def _fake_nlm_runner(args, timeout=30.0):
+            if args[:2] == ["nlm", "usage"]:
+                return 0, json.dumps({"windows": [{"window": "rolling", "percent_remaining": 80.0}, {"window": "weekly", "percent_remaining": 80.0}]}), ""
+            if args[:3] == ["nlm", "source", "list"]:
+                return 0, json.dumps([{"id": kb_uuid, "title": "KB_Doc.md"}]), ""
+            if args[:3] == ["nlm", "source", "add"]:
+                return 0, json.dumps({"source_id": up_uuid, "title": "C04_test.txt"}), ""
+            if args[:3] == ["nlm", "source", "delete"]:
+                return 0, "{}", ""
+            if args[:3] == ["nlm", "query", "notebook"]:
+                if query_behavior["mode"] == "quota_err":
+                    return 1, "", "rate limit exceeded quota exhausted"
+                if query_behavior["mode"] == "fail":
+                    return 1, "", "temporary network failure"
+                return 0, json.dumps({
+                    "answer": "TEST nhan xet hop le.",
+                    "conversation_id": "CONV_A2",
+                    "sources_used": [kb_uuid, up_uuid],
+                    "citations": {},
+                    "references": [],
+                }), ""
+            return 1, "", "unknown"
+
+        with tempfile.TemporaryDirectory(prefix="c04_a2_rt_") as tmp_rt, \
+             mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 2)), \
+             mock.patch.object(srv, "WEB_DIR", Path(tmp_rt)), \
+             mock.patch.dict(srv.os.environ, {"THUYSTALK_DOCCHECK_NOTEBOOK_ID": nb_uuid}, clear=False), \
+             mock.patch("doc_checker_nlm.default_nlm_runner", side_effect=_fake_nlm_runner), \
+             mock.patch("doc_checker_nlm.delete_chat_history_subprocess", return_value=True):
+            # 1. Gửi tệp ở chế độ AI thành công -> giữ đúng 1 slot từ _reserve_ai_quota_slot
+            st, r1 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": "TEST_a2.txt", "contentBase64": txt_b64}]},
+                headers={"Authorization": "Bearer TOK_A2"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(r1["mode"], "ai")
+            j1 = self._wait_job_done(r1["jobId"])
+            self.assertEqual(j1["aiStatus"], "done")
+            with srv._AI_LOCK:
+                self.assertEqual(len(srv._AI_USER_SENDS.get("TEST_UID_A2", [])), 1)
+                self.assertEqual(len(srv._AI_GLOBAL_DAILY_SENDS), 1)
+
+            # 2. Nếu nlm lỗi thường -> hoàn lại slot AI đã giữ (vẫn chỉ là 1)
+            query_behavior["mode"] = "fail"
+            st, r2 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": r1["session"], "notes": "TEST lỗi thường"},
+                headers={"Authorization": "Bearer TOK_A2"},
+            )
+            self.assertEqual(st, 200)
+            j2 = self._wait_job_done(r2["jobId"])
+            self.assertEqual(j2["aiStatus"], "ai_error")
+            with srv._AI_LOCK:
+                self.assertEqual(len(srv._AI_USER_SENDS.get("TEST_UID_A2", [])), 1)
+
+            # 3. Nếu đang giữ hết _AI_SEMAPHORE (2 chỗ từ Kho A-D), job Kho E chờ tới khi nhả
+            query_behavior["mode"] = "ok"
+            self.assertTrue(srv._AI_SEMAPHORE.acquire(blocking=False))
+            self.assertTrue(srv._AI_SEMAPHORE.acquire(blocking=False))
+            try:
+                st, r3 = self._req(
+                    "POST",
+                    "/api/doc-check/analyze",
+                    {"session": r1["session"], "notes": "TEST đợi semaphore"},
+                    headers={"Authorization": "Bearer TOK_A2"},
+                )
+                self.assertEqual(st, 200)
+                time.sleep(0.18)
+                st_p, d_p = self._req("GET", f"/api/doc-check/job?id={r3['jobId']}")
+                self.assertEqual(st_p, 200)
+                self.assertNotEqual(d_p.get("status"), "done")
+            finally:
+                srv._AI_SEMAPHORE.release()
+                srv._AI_SEMAPHORE.release()
+            j3 = self._wait_job_done(r3["jobId"])
+            self.assertEqual(j3["aiStatus"], "done")
+
+            # 4. Gặp lỗi hạn mức NLM -> đặt _AI_PAUSED_UNTIL, hoàn slot, trả ai_paused và /quota nhận diện ngay
+            query_behavior["mode"] = "quota_err"
+            with srv._AI_LOCK:
+                used_before = len(srv._AI_USER_SENDS.get("TEST_UID_A2", []))
+            st, r4 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": r1["session"], "notes": "TEST lỗi quota NLM"},
+                headers={"Authorization": "Bearer TOK_A2"},
+            )
+            self.assertEqual(st, 200)
+            j4 = self._wait_job_done(r4["jobId"])
+            self.assertEqual(j4["aiStatus"], "ai_paused")
+            self.assertGreater(srv._AI_PAUSED_UNTIL, time.time())
+            with srv._AI_LOCK:
+                self.assertEqual(len(srv._AI_USER_SENDS.get("TEST_UID_A2", [])), used_before)
+
+            st_q, q_paused = self._req("GET", "/api/doc-check/quota", headers={"Authorization": "Bearer TOK_A2"})
+            self.assertEqual(st_q, 200)
+            self.assertEqual(q_paused["mode"], "machine")
+            self.assertEqual(q_paused["modeReason"], "ai_paused")
+            self.assertGreater(q_paused["aiPausedUntil"], time.time())
 
 
 if __name__ == "__main__":

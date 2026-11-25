@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import logging
@@ -93,13 +94,14 @@ def _parse_iso_to_ts(iso_str: str, fallback: float) -> float:
 def check_nlm_usage_status(
     now: float | None = None,
     runtime_dir: Path | None = None,
-    nlm_runner: Callable[..., tuple[int, str, str]] = default_nlm_runner,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
     force_refresh: bool = False,
 ) -> tuple[bool, str, float]:
     """
     Kiểm tra tệp tạm dừng runtime/c04_ai_paused.json và `nlm usage --json` (cache 60s).
     Trả về (ai_available, reason_code, paused_until_ts).
     """
+    nlm_runner = nlm_runner or default_nlm_runner
     cur = time.time() if now is None else float(now)
     rt_dir = Path(runtime_dir or DEFAULT_RUNTIME_DIR)
     pause_file = rt_dir / "c04_ai_paused.json"
@@ -163,10 +165,11 @@ def invalidate_source_list_cache():
 def list_notebook_sources(
     notebook_id: str,
     now: float | None = None,
-    nlm_runner: Callable[..., tuple[int, str, str]] = default_nlm_runner,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
     """Chạy `nlm source list --json -- <notebook_id>` (cache 60s)."""
+    nlm_runner = nlm_runner or default_nlm_runner
     cur = time.time() if now is None else float(now)
     nb_id = str(notebook_id or "").strip()
     if not UUID_RE.match(nb_id):
@@ -308,9 +311,10 @@ def compute_cleanup_plan(
 def delete_sources_in_batches(
     source_ids: list[str],
     batch_size: int = 25,
-    nlm_runner: Callable[..., tuple[int, str, str]] = default_nlm_runner,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
 ) -> list[str]:
     """Xóa các source_id bằng `nlm source delete --confirm --json -- ...` theo lô 20-30 ID."""
+    nlm_runner = nlm_runner or default_nlm_runner
     clean_ids = [str(s).strip() for s in source_ids if UUID_RE.match(str(s or "").strip())]
     deleted: list[str] = []
     for start in range(0, len(clean_ids), batch_size):
@@ -773,9 +777,10 @@ def run_startup_and_hourly_cleanup(
     get_active_ids_fn: Callable[[], set[str]],
     now: float | None = None,
     runtime_dir: Path | None = None,
-    nlm_runner: Callable[..., tuple[int, str, str]] = default_nlm_runner,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
 ):
     """Bước dọn nền R5-03: xóa mọi nguồn C04_ quá 7 ngày (không thuộc phiên còn sống), cập nhật chỉ mục."""
+    nlm_runner = nlm_runner or default_nlm_runner
     nb_id = str(notebook_id or "").strip()
     if not nb_id or not UUID_RE.match(nb_id):
         return
@@ -839,14 +844,19 @@ def execute_doc_check_ai_stage(
     base_postprocessor: Callable[[str], str],
     notebook_id: str | None = None,
     runtime_dir: Path | None = None,
-    nlm_runner: Callable[..., tuple[int, str, str]] = default_nlm_runner,
-    chat_deleter: Callable[[str, str], bool] = delete_chat_history_subprocess,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
+    chat_deleter: Callable[[str, str], bool] | None = None,
     deadline_seconds: float = AI_STAGE_DEADLINE_SECONDS,
+    ai_semaphore: threading.Semaphore | None = None,
+    quota_error_detector: Callable[..., bool] | None = None,
+    on_quota_error: Callable[[float], float] | None = None,
 ) -> dict[str, Any]:
     """
     Thực thi giai đoạn AI của một lượt kiểm tra (cả chế độ AI và hỏi KB_ ở chế độ máy).
-    Tự động rollback nguồn vừa tải + hoàn lượt nếu lỗi hoặc vượt trần 6 phút.
+    Dùng chung `_AI_SEMAPHORE` (nếu truyền) trong lúc kiểm/tải/hỏi/dọn và tự cập nhật `_AI_PAUSED_UNTIL` khi lỗi hạn mức.
     """
+    nlm_runner = nlm_runner or default_nlm_runner
+    chat_deleter = chat_deleter or delete_chat_history_subprocess
     nb_id = str(notebook_id or os.environ.get("THUYSTALK_DOCCHECK_NOTEBOOK_ID") or "").strip()
     rt_dir = Path(runtime_dir or DEFAULT_RUNTIME_DIR)
     if not nb_id or not UUID_RE.match(nb_id):
@@ -855,10 +865,57 @@ def execute_doc_check_ai_stage(
     start_mono = time.monotonic()
     deadline_mono = start_mono + float(deadline_seconds)
 
-    ok_usage, usage_reason, paused_until = check_nlm_usage_status(runtime_dir=rt_dir, nlm_runner=nlm_runner)
-    if not ok_usage:
-        return {"aiStatus": usage_reason, "analysis": "", "aiPausedUntil": paused_until}
+    sem_ctx = ai_semaphore if ai_semaphore is not None else contextlib.nullcontext()
+    with sem_ctx:
+        return _execute_doc_check_ai_stage_core(
+            nb_id=nb_id,
+            rt_dir=rt_dir,
+            deadline_mono=deadline_mono,
+            job_id=job_id,
+            session_id=session_id,
+            mode=mode,
+            notes=notes,
+            upload_items=upload_items,
+            rule_result=rule_result,
+            identity=identity,
+            lock=lock,
+            jobs_map=jobs_map,
+            sessions_map=sessions_map,
+            in_flight_set=in_flight_set,
+            rebuild_active_fn=rebuild_active_fn,
+            refund_fn=refund_fn,
+            base_postprocessor=base_postprocessor,
+            nlm_runner=nlm_runner,
+            chat_deleter=chat_deleter,
+            quota_error_detector=quota_error_detector,
+            on_quota_error=on_quota_error,
+        )
 
+
+def _execute_doc_check_ai_stage_core(
+    *,
+    nb_id: str,
+    rt_dir: Path,
+    deadline_mono: float,
+    job_id: str,
+    session_id: str,
+    mode: str,
+    notes: str,
+    upload_items: list[tuple[str, str, bytes]],
+    rule_result: dict[str, Any] | None,
+    identity: dict | None,
+    lock: threading.Lock,
+    jobs_map: dict,
+    sessions_map: dict,
+    in_flight_set: set[str],
+    rebuild_active_fn: Callable[[], None],
+    refund_fn: Callable[[], None],
+    base_postprocessor: Callable[[str], str],
+    nlm_runner: Callable[..., tuple[int, str, str]],
+    chat_deleter: Callable[[str, str], bool],
+    quota_error_detector: Callable[..., bool] | None,
+    on_quota_error: Callable[[float], float] | None,
+) -> dict[str, Any]:
     newly_uploaded_ids: list[str] = []
     temp_dir: Path | None = None
     conv_id: str = ""
@@ -881,6 +938,11 @@ def execute_doc_check_ai_stage(
         refund_fn()
 
     try:
+        ok_usage, usage_reason, paused_until = check_nlm_usage_status(runtime_dir=rt_dir, nlm_runner=nlm_runner)
+        if not ok_usage:
+            refund_fn()
+            return {"aiStatus": usage_reason, "analysis": "", "aiPausedUntil": paused_until}
+
         cur_now = time.time()
         all_sources = list_notebook_sources(nb_id, now=cur_now, nlm_runner=nlm_runner)
         with lock:
@@ -902,6 +964,7 @@ def execute_doc_check_ai_stage(
 
         if is_machine_kb:
             if not kb_ids:
+                refund_fn()
                 return {"aiStatus": "ai_error", "analysis": "Chưa có tài liệu tri thức KB_ trong kho để trả lời câu hỏi.", "aiPausedUntil": 0.0}
         else:
             # Dọn 7 ngày & nhả chỗ nếu vượt 280
@@ -911,6 +974,7 @@ def execute_doc_check_ai_stage(
                 if deleted:
                     remove_sources_from_index(deleted, runtime_dir=rt_dir)
             if plan["capacity_blocked"]:
+                refund_fn()
                 return {"aiStatus": "ai_paused", "analysis": "", "aiPausedUntil": cur_now + 1800.0}
 
             # Tải tệp mới của lượt này lên NotebookLM bằng tên trung tính C04_
@@ -935,10 +999,14 @@ def execute_doc_check_ai_stage(
                     file_path = temp_dir / neutral_name
                     file_path.write_bytes(raw_bytes)
 
-                    rc, out_str, _err = nlm_runner(
+                    rc, out_str, err_str = nlm_runner(
                         ["nlm", "source", "add", "--file", str(file_path), "--title", neutral_name, "--wait", "--json", "--", nb_id],
                         timeout=max(20.0, min(180.0, deadline_mono - time.monotonic())),
                     )
+                    if callable(quota_error_detector) and quota_error_detector(out_str, err_str, None, rc, ""):
+                        paused_until = float(on_quota_error(time.time())) if callable(on_quota_error) else (time.time() + 1800.0)
+                        _rollback_turn()
+                        return {"aiStatus": "ai_paused", "analysis": "", "aiPausedUntil": paused_until}
                     if rc != 0:
                         raise RuntimeError(f"Upload failed rc={rc}")
                     sid = _extract_upload_source_id(out_str)
@@ -972,6 +1040,7 @@ def execute_doc_check_ai_stage(
                 job["status"] = "ai_running"
 
         if not is_machine_kb and not session_source_ids and not kb_ids:
+            refund_fn()
             return {"aiStatus": "ai_error", "analysis": "", "aiPausedUntil": 0.0}
 
         prompt_text = build_doc_check_prompt(
@@ -991,13 +1060,18 @@ def execute_doc_check_ai_stage(
             timeout_sec=query_timeout,
         )
 
-        rc, q_out, _q_err = nlm_runner(cmd, timeout=query_timeout + 10.0)
+        rc, q_out, q_err = nlm_runner(cmd, timeout=query_timeout + 10.0)
         try:
             raw_answer, extracted_conv, parsed_json = _extract_query_json_answer(q_out)
         except Exception:
             raw_answer, extracted_conv, parsed_json = "", "", {}
         if extracted_conv:
             conv_id = extracted_conv
+
+        if callable(quota_error_detector) and quota_error_detector(q_out, q_err, parsed_json, rc, raw_answer):
+            paused_until = float(on_quota_error(time.time())) if callable(on_quota_error) else (time.time() + 1800.0)
+            _rollback_turn()
+            return {"aiStatus": "ai_paused", "analysis": "", "aiPausedUntil": paused_until}
 
         if time.monotonic() >= deadline_mono:
             raise TimeoutError("AI deadline exceeded after query")
