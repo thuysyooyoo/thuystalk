@@ -278,6 +278,32 @@ class TestDocCheckerRules(unittest.TestCase):
         self.assertEqual(cmap["pod"]["trangThai"], "khớp")
         self.assertEqual(cmap["goods_hs"]["trangThai"], "khớp")
 
+    def test_table_seal_no_used_in_container_seal_comparison(self):
+        """A12: Seal No. trong bảng DOCX/XLSX (TSTU1234576 + TS998877 vs TS998878) phải báo lệch thay vì thiếu seal."""
+        res = rules.evaluate_session_rules(
+            [
+                {
+                    "filename": "TEST_INVOICE_SEAL.docx",
+                    "status": "đọc được",
+                    "reason": "",
+                    "text": "COMMERCIAL INVOICE",
+                    "tables": [[["Container No.", "TSTU1234576"], ["Seal No.", "TS998877"]]],
+                },
+                {
+                    "filename": "TEST_PL_SEAL.xlsx",
+                    "status": "đọc được",
+                    "reason": "",
+                    "text": "PACKING LIST",
+                    "tables": [[["Container No.", "TSTU1234576"], ["Seal No.", "TS998878"]]],
+                },
+            ],
+            mode="machine",
+        )
+        cmap = _criteria_map(res)
+        self.assertEqual(cmap["container_seal"]["trangThai"], "lệch")
+        self.assertIn("TS998877", cmap["container_seal"]["giaTriTheoChungTu"]["TEST_INVOICE_SEAL.docx"])
+        self.assertIn("TS998878", cmap["container_seal"]["giaTriTheoChungTu"]["TEST_PL_SEAL.xlsx"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -638,7 +638,7 @@ def _extract_containers_and_seals(raw: str) -> tuple[list[str], list[str]]:
 
     seals = []
     for pat in (
-        r"(?i)\bSeal\s*(?:No\.?|#)?[ \t]*[:：\-]?[ \t]*([A-Z0-9][A-Z0-9\-]{5,20})",
+        r"(?i)\bSeal\s*(?:No\.?|#)?[ \t]*[:：\-|]?[ \t]*([A-Z0-9][A-Z0-9\-]{5,20})",
         r"(?i)\b[A-Z]{4}\s?\d{7}\s*/\s*([A-Z0-9][A-Z0-9\-]{5,20})\b",
     ):
         for m in re.finditer(pat, text):
@@ -887,9 +887,18 @@ def extract_fields_from_document(doc: dict[str, Any]) -> dict[str, Any]:
                         captured = ""
                 _assign_if_empty(fields, key, captured)
 
-    # Hợp nhất Container & Seal từ toàn văn + trường vừa trích
-    c_raw = " ".join(filter(None, [str(fields.get("container_seal") or ""), str(fields.get("container_no") or ""), str(fields.get("seal_no") or ""), text]))
+    # Hợp nhất Container & Seal từ toàn văn + trường trích từ bảng (container_no, seal_no, container_seal) (A12)
+    c_raw = " ".join(filter(None, [str(fields.get("container_seal") or ""), text]))
     conts, seals = _extract_containers_and_seals(c_raw)
+    if fields.get("container_no"):
+        for m_c in re.finditer(r"\b([A-Z]{4})\s?(\d{7})\b", str(fields["container_no"]).upper()):
+            cc = m_c.group(1) + m_c.group(2)
+            if cc not in conts:
+                conts.append(cc)
+    if fields.get("seal_no"):
+        for tok in re.split(r"[\s,;/|]+", str(fields["seal_no"]).strip().upper()):
+            if _is_valid_seal(tok) and tok not in seals:
+                seals.append(tok)
     fields["_containers"] = conts
     fields["_seals"] = seals
     if conts or seals:
