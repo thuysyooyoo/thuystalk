@@ -6581,6 +6581,7 @@
             phone,
             isNew: !hasExistingDoc,
             recordConsent: true,
+            consentVersion: 2,
             source: completionSource
           });
           removePendingRegProfile(curUser);
@@ -6946,6 +6947,7 @@
               <li>Lưu trữ tiến trình đọc tài liệu chuyên đề, kết quả Mini-test chuyên môn.</li>
               <li>Cung cấp và gửi tài liệu, checklist nghiệp vụ, biểu mẫu hải quan qua email theo yêu cầu.</li>
               <li>Phản hồi và tư vấn chuyên sâu 1-1 về thủ tục hải quan, chính sách XNK, quản trị rủi ro.</li>
+              <li>Kiểm tra bộ chứng từ bằng AI theo yêu cầu của bạn.</li>
             </ul>
 
             <h4 style="color:#064E3B; margin:16px 0 6px; font-size:0.95rem; font-weight:800;">2. Phạm Vi Dữ Liệu Thu Thập</h4>
@@ -6953,6 +6955,7 @@
               <li>Thông tin cơ bản: Họ và tên, địa chỉ email, số điện thoại / Zalo.</li>
               <li>Thông tin công việc (tự nguyện): Đơn vị công tác, chức vụ, câu hỏi / tình huống tư vấn.</li>
               <li>Thông tin tiến độ: Lịch sử làm Mini Test và lượt tải tài liệu chuyên đề.</li>
+              <li>Chứng từ bạn tải lên (khi dùng tính năng kiểm tra bộ chứng từ lúc đã đăng nhập).</li>
             </ul>
 
             <h4 style="color:#064E3B; margin:16px 0 6px; font-size:0.95rem; font-weight:800;">3. Tiêu Chuẩn Bảo Mật &amp; Cam Kết Không Chia Sẻ</h4>
@@ -6973,6 +6976,14 @@
               <div><strong>Email liên hệ:</strong> <a href="mailto:thuystalk.official@gmail.com" style="color:#047857; font-weight:700;">thuystalk.official@gmail.com</a></div>
               <div><strong>Hotline / Zalo hỗ trợ:</strong> <a href="https://zalo.me/84767648862" target="_blank" style="color:#047857; font-weight:700;">0767.648.862</a></div>
             </div>
+
+            <h4 style="color:#064E3B; margin:16px 0 6px; font-size:0.95rem; font-weight:800;">6. Kiểm tra bộ chứng từ bằng AI (khi bạn đã đăng nhập)</h4>
+            <ul style="margin:0 0 14px 20px; padding:0; color:#334155;">
+              <li>Chứng từ bạn gửi ở mục "Kiểm tra chứng từ" trong khung AI hỏi đáp (có thể có tên, địa chỉ, chữ ký và số liệu kinh doanh) được gửi lên Google NotebookLM, trong tài khoản Google của Thúy, để AI đọc và nhận xét. Máy chủ của Google có thể đặt ở nước ngoài.</li>
+              <li>Tệp được giữ tối đa 7 ngày rồi tự xóa; câu hỏi và nhận xét của AI về chứng từ của bạn cũng được xóa trong thời hạn này. Lịch sử trao đổi chỉ hiện đến khi bạn tải lại trang. Bạn có thể yêu cầu xóa sớm qua email hoặc Zalo ở mục 5.</li>
+              <li>Chỉ tải lên chứng từ bạn có quyền chia sẻ.</li>
+              <li>Khi chưa đăng nhập, tệp chỉ được máy chủ của Thúy đọc trong bộ nhớ và không gửi lên AI.</li>
+            </ul>
           </div>
           <div style="padding:14px 24px; border-top:1px solid #E2E8F0; background:#FFFFFF !important; display:flex; justify-content:flex-end;">
             <button type="button" class="btn btn-primary btn-sm" data-close-modal="privacyPolicyModal">Đã hiểu &amp; Đóng</button>
@@ -7432,6 +7443,7 @@
             phone: resolvedPhone,
             isNew: !docRes.exists,
             recordConsent: true,
+            consentVersion: 2,
             source: source || "ThuysTalk Email Registration"
           });
           savedOk = true;

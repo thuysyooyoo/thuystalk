@@ -395,8 +395,30 @@
       }
       if (profileData.recordConsent) {
         payload.consentAt = firebase.firestore.FieldValue.serverTimestamp();
+        payload.consentVersion = Number(profileData.consentVersion) || 2;
       }
       await db.collection("learners").doc(user.uid).set(payload, { merge: true });
+      return true;
+    },
+    CURRENT_PRIVACY_CONSENT_VERSION: 2,
+    recordDocCheckConsent: async function (version = 2) {
+      initFirebase();
+      const user = auth ? auth.currentUser : null;
+      if (!user || user.emailVerified !== true) {
+        throw new Error("Tài khoản chưa xác thực email.");
+      }
+      if (!db) return false;
+      const ver = Number(version) || 2;
+      await db.collection("learners").doc(user.uid).set(
+        {
+          uid: user.uid,
+          email: user.email || "",
+          emailVerified: true,
+          consentVersion: ver,
+          consentAt: firebase.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
       return true;
     },
     deleteUnconsentedGoogleUser: async function (allowDeleteAccount = false) {
