@@ -293,15 +293,28 @@ DEFAULT_MANDATORY_DOCS: list[dict[str, Any]] = [
 _STOP_LABEL_TEXT = (
     r"(?:Commercial\s+Invoice|Invoice\s+No\.?|Inv\.?\s*No\.?|Invoice\s+Date|Date\s+of\s+Invoice|"
     r"Contract\s+No\.?|Sales\s+Contract|B/?L\s+No\.?|Bill\s+of\s+Lading|AWB\s+No\.?|"
-    r"Number\s+and\s+date\s+of\s+invoices|Goods\s+consigned\s+from|Goods\s+consigned\s+to|"
+    r"Booking\s+No\.?|Carrier|Freight|Vessel(?:\s*/\s*Voyage)?|"
+    r"Place\s+of\s+Delivery|Place\s+of\s+Receipt|Place\s+and\s+Date\s+of\s+Issue|Shipped\s+on\s+Board(?:\s+Date)?|"
+    r"Number\s+and\s+date\s+of\s+invoices|Number\s+of\s+Original\s+B/?L|Goods\s+consigned\s+from|Goods\s+consigned\s+to|"
     r"Seller|Shipper|Exporter|Consignor|Buyer|Consignee|Importer|Notify\s+Party|"
     r"Port\s+of\s+Loading|POL|Loading\s+Port|Port\s+of\s+Discharge|POD|Discharge\s+Port|"
     r"Total\s+Packages?|No\.?\s*of\s*Packages?|Cartons?|Gross\s+Weight|G\.?W\.?|Net\s+Weight|N\.?W\.?|"
     r"Measurement|CBM|Container\s+No\.?|Container\s*/\s*Seal|Seal\s+No\.?|HS\s*Code|"
     r"Incoterms?|Delivery\s+Terms?|Total\s+Amount|Total\s+Value|Currency|Payment\s+Terms?|"
-    r"Description\s+of\s+Goods|Date)"
+    r"Description\s+of\s+Goods|Marks\s*(?:&|and)\s*Numbers|Date)"
 )
 _STOP_LOOKAHEAD_RE = re.compile(rf"(?i)(?=(?:\s+(?:{_STOP_LABEL_TEXT})\s*[:：#]))")
+
+_EXTRA_KNOWN_LABELS_RE = re.compile(
+    r"^(?:booking(?:\s*no\.?)?|carrier|freight(?:\s+terms?)?|notify\s+party|also\s+notify|"
+    r"vessel(?:\s*/\s*voyage)?|voyage(?:\s*no\.?)?|ocean\s+vessel|feeder\s+vessel|"
+    r"place\s+of\s+delivery|place\s+of\s+receipt|final\s+destination|pre[\-\s]*carriage\s+by|"
+    r"place\s+and\s+date\s+of\s+issue|shipped\s+on\s+board(?:\s+date)?|on\s+board\s+date|"
+    r"number\s+of\s+original\s+b/?l|for\s+delivery\s+of\s+goods|marks\s*(?:&|and)\s*numbers|"
+    r"payment\s+terms?|terms\s+of\s+payment|country\s+of\s+origin|origin\s+criterion|"
+    r"particulars\s+furnished\s+by\s+shipper|remarks?)$",
+    re.IGNORECASE,
+)
 
 _LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:co\.?|company|ltd\.?|limited|inc\.?|incorporated|corp\.?|corporation|jsc|llc|"
@@ -553,7 +566,7 @@ def _clean_captured_value(raw: str) -> str:
     m_stop = _STOP_LOOKAHEAD_RE.search(s)
     if m_stop and m_stop.start() > 0:
         s = s[: m_stop.start()].strip(" :：-–|,;")
-    if _EMPTY_VALUE_RE.match(s):
+    if not s or not re.search(r"[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]", s) or _EMPTY_VALUE_RE.match(s) or _is_known_label(s):
         return ""
     return s[:180]
 
@@ -579,15 +592,26 @@ def _normalize_port_tokens(raw: str) -> set[str]:
     return {t for t in s.split() if len(t) >= 2}
 
 
-def _extract_hs_codes(raw: str) -> list[str]:
-    cleaned = re.sub(r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b", " ", str(raw or ""))
-    found = re.findall(r"(?<![A-Za-z0-9\-/])\d{4}(?:[.\s]?\d{2,4}){1,2}(?![A-Za-z0-9\-/])", cleaned)
-    out = []
-    for item in found:
-        digits = re.sub(r"\D", "", item)
-        if 6 <= len(digits) <= 10 and digits not in out:
-            out.append(digits)
+def _extract_hs_pairs_from_text(raw: str, require_label: bool = False) -> list[tuple[str, str]]:
+    """Trích các cặp (dạng_hiển_thị, chỉ_số) mã HS, không ghép dính số xuyên dấu cách giữa 2 cụm."""
+    text = re.sub(r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b", " ", str(raw or ""))
+    if require_label:
+        pat = re.compile(r"(?i)(?:HS(?:\s*Code)?|Tariff(?:\s*Code)?|Mã\s*HS)\s*[:：#\-]?\s*(\d{4}(?:\.\d{2}){1,3}|\d{6,10})\b")
+    else:
+        pat = re.compile(r"(?<![A-Za-z0-9\-/\.])(\d{4}(?:\.\d{2}){1,3}|\d{6,10})(?![A-Za-z0-9\-/\.])")
+    seen_digits: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for m in pat.finditer(text):
+        disp = m.group(1).strip(".")
+        digits = re.sub(r"\D", "", disp)
+        if 6 <= len(digits) <= 10 and digits not in seen_digits:
+            seen_digits.add(digits)
+            out.append((disp, digits))
     return out
+
+
+def _extract_hs_codes(raw: str) -> list[str]:
+    return [digits for _disp, digits in _extract_hs_pairs_from_text(raw, require_label=False)]
 
 
 def _extract_containers_and_seals(raw: str) -> tuple[list[str], list[str]]:
@@ -660,16 +684,16 @@ _LABEL_FIELD_MAP: list[tuple[str, re.Pattern]] = [
     ("buyer", re.compile(r"^(?:buyer|consignee|importer|bên\s*mua|người\s*mua|goods\s+consigned\s+to.*)$", re.I)),
     ("pol", re.compile(r"^(?:pol|port\s+of\s+loading|loading\s+port|cảng\s*xếp)$", re.I)),
     ("pod", re.compile(r"^(?:pod|port\s+of\s+discharge|discharge\s+port|cảng\s*dỡ|destination\s+port)$", re.I)),
-    ("total_packages", re.compile(r"^(?:total\s*packages?|no\.?\s*of\s*packages?|packages?|tổng\s*số\s*kiện)$", re.I)),
-    ("gross_weight", re.compile(r"^(?:gross\s*weight|g\.?w\.?|trọng\s*lượng\s*cả\s*bì)$", re.I)),
-    ("net_weight", re.compile(r"^(?:net\s*weight|n\.?w\.?|trọng\s*lượng\s*tịnh)$", re.I)),
-    ("cbm", re.compile(r"^(?:cbm|measurement|volume|số\s*khối)$", re.I)),
+    ("total_packages", re.compile(r"^(?:total\s*packages?|no\.?\s*of\s*packages?|packages?|tổng\s*số\s*kiện)(?:\s*\([^)]{1,16}\))?$", re.I)),
+    ("gross_weight", re.compile(r"^(?:gross\s*weight|g\.?w\.?|trọng\s*lượng\s*cả\s*bì)(?:\s*\([^)]{1,16}\))?$", re.I)),
+    ("net_weight", re.compile(r"^(?:net\s*weight|n\.?w\.?|trọng\s*lượng\s*tịnh)(?:\s*\([^)]{1,16}\))?$", re.I)),
+    ("cbm", re.compile(r"^(?:cbm|measurement|volume|số\s*khối)(?:\s*\([^)]{1,16}\))?$", re.I)),
     ("container_no", re.compile(r"^(?:container\s*no\.?|số\s*container|cntr\s*no\.?)$", re.I)),
     ("seal_no", re.compile(r"^(?:seal\s*no\.?|số\s*seal)$", re.I)),
-    ("container_seal", re.compile(r"^(?:container\s*/\s*seal(?:\s*no\.?)?|container\s*(?:&|and)\s*seal)$", re.I)),
-    ("goods_hs", re.compile(r"^(?:hs\s*code|mã\s*hs|tariff\s*code)$", re.I)),
+    ("container_seal", re.compile(r"^(?:container\s*(?:no\.?\s*)?/\s*seal(?:\s*no\.?)?|container\s*(?:&|and)\s*seal)$", re.I)),
+    ("goods_hs", re.compile(r"^(?:hs\s*code|mã\s*hs|tariff\s*code)(?:\s*\([^)]{1,16}\))?$", re.I)),
     ("incoterms", re.compile(r"^(?:incoterms?|trade\s*terms?|delivery\s*terms?|điều\s*kiện\s*giao\s*hàng)$", re.I)),
-    ("total_amount", re.compile(r"^(?:total\s*amount|total\s*value|invoice\s*value|contract\s*value|tổng\s*trị\s*giá)$", re.I)),
+    ("total_amount", re.compile(r"^(?:total\s*amount|total\s*value|invoice\s*value|contract\s*value|tổng\s*trị\s*giá)(?:\s*\([^)]{1,16}\))?$", re.I)),
     ("currency", re.compile(r"^(?:currency|đồng\s*tiền)$", re.I)),
     ("goods_desc", re.compile(r"^(?:description\s+of\s+goods|commodity|tên\s*hàng|mô\s*tả\s*hàng\s*hóa)$", re.I)),
 ]
@@ -683,6 +707,22 @@ def _match_label(cell_text: str) -> str | None:
         if pat.match(clean):
             return field_key
     return None
+
+
+_MULTI_LABEL_LINE_RE = re.compile(
+    rf"^(?:(?:{_STOP_LABEL_TEXT})[\s:：#./\-]*)+$",
+    re.IGNORECASE,
+)
+
+
+def _is_known_label(text: str) -> bool:
+    """Trả True nếu chuỗi là 1 nhãn hoặc nhiều nhãn ghép cùng dòng chứ không phải giá trị dữ liệu (A5)."""
+    clean = re.sub(r"\s+", " ", str(text or "").strip().rstrip(":：#"))
+    if not clean or len(clean) > 95:
+        return False
+    if _match_label(clean) is not None or _EXTRA_KNOWN_LABELS_RE.match(clean):
+        return True
+    return bool(_MULTI_LABEL_LINE_RE.match(clean))
 
 
 def _assign_if_empty(fields: dict[str, Any], key: str, raw_val: str):
@@ -702,12 +742,55 @@ def _assign_if_empty(fields: dict[str, Any], key: str, raw_val: str):
         fields[key] = val
 
 
+_SINGLE_LINE_ENTITY_FIELDS = {
+    "invoice_no",
+    "invoice_date",
+    "contract_no",
+    "bl_no",
+    "seller",
+    "buyer",
+    "pol",
+    "pod",
+    "incoterms",
+    "currency",
+    "total_packages",
+    "gross_weight",
+    "net_weight",
+    "cbm",
+    "total_amount",
+}
+
+
 def _extract_fields_from_tables(tables: list, fields: dict[str, Any]):
-    """Bước 1: ưu tiên trích cặp (nhãn, giá trị) và cột bảng từ tables."""
+    """Bước 1: ưu tiên trích cặp (nhãn, giá trị), ô xếp dọc NHÃN\\nGIÁ TRỊ (PDF 2 cột) và cột bảng."""
     for tbl in tables or []:
         if not isinstance(tbl, list) or not tbl:
             continue
-        # Kiểm tra hàng tiêu đề (multi-column header row)
+        # 1a. Ô xếp dọc: NHÃN trên dòng đầu, giá trị ngay dòng dưới bên trong cùng ô/cột
+        for row in tbl:
+            if not isinstance(row, list):
+                continue
+            for cell in row:
+                cell_lines = [ln.strip() for ln in str(cell or "").splitlines() if ln.strip()]
+                if len(cell_lines) < 2:
+                    continue
+                idx = 0
+                while idx < len(cell_lines):
+                    fk = _match_label(cell_lines[idx])
+                    if fk:
+                        vals: list[str] = []
+                        k = idx + 1
+                        while k < len(cell_lines) and not _is_known_label(cell_lines[k]):
+                            vals.append(cell_lines[k])
+                            k += 1
+                        if vals:
+                            chosen = vals[0] if fk in _SINGLE_LINE_ENTITY_FIELDS else " ".join(vals)
+                            _assign_if_empty(fields, fk, chosen)
+                        idx = k
+                    else:
+                        idx += 1
+
+        # 1b. Hàng tiêu đề nhiều cột (multi-column header row)
         if len(tbl) >= 2 and isinstance(tbl[0], list):
             header_map = {}
             for col_i, h_cell in enumerate(tbl[0]):
@@ -718,9 +801,12 @@ def _extract_fields_from_tables(tables: list, fields: dict[str, Any]):
                 for data_row in tbl[1:]:
                     for col_i, fk in header_map.items():
                         if col_i < len(data_row):
-                            _assign_if_empty(fields, fk, str(data_row[col_i] or ""))
+                            cell_val = str(data_row[col_i] or "").strip()
+                            if fk in _SINGLE_LINE_ENTITY_FIELDS and "\n" in cell_val:
+                                cell_val = cell_val.splitlines()[0].strip()
+                            _assign_if_empty(fields, fk, cell_val)
 
-        # Kiểm tra cặp (nhãn, giá trị) cạnh nhau trong từng dòng
+        # 1c. Cặp (nhãn, giá trị) cạnh nhau trên cùng dòng
         for row in tbl:
             if not isinstance(row, list):
                 continue
@@ -729,7 +815,9 @@ def _extract_fields_from_tables(tables: list, fields: dict[str, Any]):
                 if not fk:
                     continue
                 nxt = str(row[i + 1] or "").strip()
-                if nxt and _match_label(nxt) is None:
+                if nxt and not _is_known_label(nxt):
+                    if fk in _SINGLE_LINE_ENTITY_FIELDS and "\n" in nxt:
+                        nxt = nxt.splitlines()[0].strip()
                     _assign_if_empty(fields, fk, nxt)
 
 
@@ -775,11 +863,14 @@ def extract_fields_from_document(doc: dict[str, Any]) -> dict[str, Any]:
             m = pat.search(stripped)
             if m:
                 captured = m.group(1).strip()
-                # Hỗ trợ nhãn ở dòng i và giá trị ở dòng i+1 (ví dụ Shipper:\nABC Co., Ltd)
-                if not captured and idx + 1 < len(lines):
-                    nxt = lines[idx + 1].strip()
-                    if nxt and _match_label(nxt) is None:
+                # Hỗ trợ nhãn ở dòng i và giá trị ở dòng i+1 (bỏ qua nếu phần lấy được chính là nhãn cột bên)
+                if (not captured or _is_known_label(captured)) and idx + 1 < len(lines):
+                    nxt_raw = lines[idx + 1].strip()
+                    nxt = re.split(r"\s{2,}|\t+", nxt_raw)[0].strip() if nxt_raw else ""
+                    if nxt and not _is_known_label(nxt):
                         captured = nxt
+                    else:
+                        captured = ""
                 _assign_if_empty(fields, key, captured)
 
     # Hợp nhất Container & Seal từ toàn văn + trường vừa trích
@@ -795,16 +886,29 @@ def extract_fields_from_document(doc: dict[str, Any]) -> dict[str, Any]:
             parts.append("Seal: " + ", ".join(seals))
         fields["container_seal"] = " / ".join(parts)
 
-    # Mã HS & tên hàng (chỉ lấy từ trường HS đã trích hoặc ngữ cảnh có nhãn HS/Tariff)
-    hs_sources = []
+    # Mã HS & tên hàng (tách riêng từng cụm trước khi bóc mã HS, giữ dạng hiển thị như 0304.62)
+    hs_pairs: list[tuple[str, str]] = []
+    seen_hs_digits: set[str] = set()
+
+    def _add_pairs(pairs: list[tuple[str, str]]):
+        for disp, digits in pairs:
+            if digits not in seen_hs_digits:
+                seen_hs_digits.add(digits)
+                hs_pairs.append((disp, digits))
+
     if fields.get("goods_hs"):
-        hs_sources.append(str(fields["goods_hs"]))
-    for m_hs in re.finditer(r"(?i)(?:HS(?:\s*Code)?|Tariff(?:\s*Code)?|Mã\s*HS)\s*[:：#]?\s*([0-9][0-9.\s]{4,14})", text):
-        hs_sources.append(m_hs.group(1))
-    hs_list = _extract_hs_codes(" ".join(hs_sources))
-    fields["_hs_codes"] = hs_list
-    if hs_list:
-        fields["goods_hs"] = ", ".join(hs_list) + (f" ({fields['goods_desc']})" if fields.get("goods_desc") else "")
+        _add_pairs(_extract_hs_pairs_from_text(str(fields["goods_hs"]), require_label=False))
+    if fields.get("goods_desc"):
+        _add_pairs(_extract_hs_pairs_from_text(str(fields["goods_desc"]), require_label=True))
+    _add_pairs(_extract_hs_pairs_from_text(text, require_label=True))
+
+    fields["_hs_codes"] = [digits for _disp, digits in hs_pairs]
+    hs_displays = [disp for disp, _digits in hs_pairs]
+    desc_short = ""
+    if fields.get("goods_desc"):
+        desc_short = re.split(r"(?i)\b(?:HS\s*Code|Carrying\s+temperature|SHIPPER'?S\s+LOAD)\b", str(fields["goods_desc"]))[0].strip(" :：-–|,;")
+    if hs_displays:
+        fields["goods_hs"] = ", ".join(hs_displays) + (f" ({desc_short})" if desc_short else "")
     elif fields.get("goods_desc"):
         fields["goods_hs"] = str(fields["goods_desc"])
 

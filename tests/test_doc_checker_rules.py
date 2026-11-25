@@ -209,6 +209,62 @@ class TestDocCheckerRules(unittest.TestCase):
             b4 = rules.load_kho_e_rules(xlsx)
             self.assertEqual(b4["field_rules"]["gross_weight"]["dung_sai"], 10.0)
 
+    def test_bl_two_column_pdf_extraction_and_hs_precision(self):
+        """A5: đọc đúng B/L PDF 2 cột TEST_VAN_DON_CO_CHU.pdf và mã HS đơn lẻ 0304.62."""
+        import doc_checker_worker as worker  # noqa: E402
+
+        pdf_path = ROOT_DIR / ".review" / "claude_tests" / "c04_nlm_test" / "TEST_VAN_DON_CO_CHU.pdf"
+        self.assertTrue(pdf_path.is_file())
+        extracted = worker.run_worker_extract([{"filename": "TEST_VAN_DON_CO_CHU.pdf", "bytes": pdf_path.read_bytes()}], mode="machine")
+        self.assertEqual(len(extracted), 1)
+        doc = extracted[0]
+        self.assertEqual(doc["status"], "đọc được")
+
+        fields = rules.extract_fields_from_document(doc)
+        self.assertEqual(fields.get("seller"), "TEST_SELLER SEAFOOD CO., LTD")
+        self.assertEqual(fields.get("buyer"), "TO ORDER OF TEST KOREA BANK")
+        self.assertEqual(fields.get("pol"), "Cat Lai, Ho Chi Minh City, Vietnam")
+        self.assertEqual(fields.get("pod"), "Busan, Korea")
+        self.assertEqual(fields.get("bl_no"), "TESTBL2611-0089")
+        self.assertEqual(fields.get("_hs_codes"), ["030462"])
+        self.assertIn("0304.62", fields.get("goods_hs", ""))
+        self.assertNotIn("0304620304", fields.get("goods_hs", ""))
+
+        # Giả lập PDF không kẻ khung (bỏ tables có viền từ extract_tables, chỉ giữ column tables từ extract_words hoặc text nhãn kề nhau)
+        plain_two_col = {
+            "filename": "TEST_nolines_bl.pdf",
+            "status": "đọc được",
+            "text": "BILL OF LADING\nSHIPPER B/L NO.\nCONSIGNEE CARRIER\nPORT OF DISCHARGE PLACE OF DELIVERY\n",
+            "tables": [],
+        }
+        plain_fields = rules.extract_fields_from_document(plain_two_col)
+        self.assertNotIn("seller", plain_fields)
+        self.assertNotIn("buyer", plain_fields)
+        self.assertNotIn("pod", plain_fields)
+
+        # Kiểm tra không báo lệch giả khi ghép với Invoice TEST
+        res = rules.evaluate_session_rules(
+            [
+                {
+                    "filename": "TEST_inv.txt",
+                    "status": "đọc được",
+                    "reason": "",
+                    "text": (
+                        "COMMERCIAL INVOICE\nInvoice No: INV-TEST-1\n"
+                        "Seller: TEST_SELLER SEAFOOD CO., LTD\n"
+                        "Port of Discharge: Busan, Korea\nHS Code: 030462\n"
+                    ),
+                    "tables": [],
+                },
+                doc,
+            ],
+            mode="machine",
+        )
+        cmap = _criteria_map(res)
+        self.assertEqual(cmap["seller"]["trangThai"], "khớp")
+        self.assertEqual(cmap["pod"]["trangThai"], "khớp")
+        self.assertEqual(cmap["goods_hs"]["trangThai"], "khớp")
+
 
 if __name__ == "__main__":
     unittest.main()

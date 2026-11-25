@@ -234,6 +234,71 @@ def _classify_extract_exception(exc: BaseException) -> str:
     return _REASON_CORRUPT
 
 
+def _extract_pdf_column_tables(page) -> list[list[list[str]]]:
+    """
+    Tái dựng bảng 2 cột từ tọa độ chữ `page.extract_words()` cho PDF chia cột (có hoặc không có viền bảng).
+    Mỗi khối 2 cột liên tiếp được gom thành 1 hàng [cột_trái, cột_phải] giữ đúng thứ tự nhãn -> giá trị cùng cột.
+    """
+    try:
+        words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
+    except Exception:
+        return []
+    if not words:
+        return []
+
+    page_w = float(getattr(page, "width", 595.0) or 595.0)
+    mid_x = page_w * 0.48
+
+    sorted_words = sorted(words, key=lambda w: (round(float(w.get("top", 0.0)), 1), float(w.get("x0", 0.0))))
+    y_rows: list[list[dict]] = []
+    for w in sorted_words:
+        w_top = float(w.get("top", 0.0))
+        if not y_rows or abs(w_top - float(y_rows[-1][0].get("top", 0.0))) > 4.0:
+            y_rows.append([w])
+        else:
+            y_rows[-1].append(w)
+
+    left_lines: list[str] = []
+    right_lines: list[str] = []
+    col_tables: list[list[list[str]]] = []
+
+    def _flush_band():
+        if left_lines or right_lines:
+            col_tables.append([["\n".join(left_lines), "\n".join(right_lines)]])
+            left_lines.clear()
+            right_lines.clear()
+
+    for row in y_rows:
+        row.sort(key=lambda w: float(w.get("x0", 0.0)))
+        segs: list[tuple[float, float, str]] = []
+        cur_words: list[dict] = []
+        for w in row:
+            if cur_words and (float(w.get("x0", 0.0)) - float(cur_words[-1].get("x1", 0.0))) >= 24.0:
+                segs.append((float(cur_words[0]["x0"]), float(cur_words[-1]["x1"]), " ".join(x["text"] for x in cur_words)))
+                cur_words = [w]
+            else:
+                cur_words.append(w)
+        if cur_words:
+            segs.append((float(cur_words[0]["x0"]), float(cur_words[-1]["x1"]), " ".join(x["text"] for x in cur_words)))
+
+        if len(segs) == 2 and segs[0][1] < page_w * 0.58 and segs[1][0] >= page_w * 0.42:
+            left_lines.append(segs[0][2])
+            right_lines.append(segs[1][2])
+        elif len(segs) == 1 and left_lines and right_lines:
+            sx0, sx1, stxt = segs[0]
+            if sx1 < mid_x:
+                left_lines.append(stxt)
+            elif sx0 >= mid_x * 0.92:
+                right_lines.append(stxt)
+            else:
+                _flush_band()
+        else:
+            _flush_band()
+
+    _flush_band()
+    return col_tables
+
+
 def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) -> dict:
     """Thực thi kiểm tra + trích văn bản/bảng hoặc làm sạch ảnh cho 1 tệp trong worker."""
     ext = Path(str(filename or "")).suffix.lower()
@@ -432,6 +497,9 @@ def _extract_single_file_in_process(filename: str, raw_bytes: bytes, mode: str) 
                                 clean_rows.append(cells)
                         if clean_rows:
                             tables.append(clean_rows)
+                    # Bổ sung cặp cột tái dựng từ tọa độ extract_words cho PDF chia cột (kể cả khi không có kẻ khung)
+                    for col_tbl in _extract_pdf_column_tables(page):
+                        tables.append(col_tbl)
             text_out = "\n\n".join(pages_txt).strip()
             if len(text_out) < DOC_CHECK_PDF_SCAN_MIN_CHARS:
                 return {
