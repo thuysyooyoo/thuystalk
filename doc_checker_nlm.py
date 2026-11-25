@@ -258,7 +258,8 @@ def compute_cleanup_plan(
     Không bao giờ đụng nguồn `KB_`, nguồn lạ, hay nguồn trong `active_session_source_ids`.
     """
     cur = time.time() if now is None else float(now)
-    today_vn = datetime.datetime.fromtimestamp(cur, tz=VN_TZ).date()
+    now_vn = datetime.datetime.fromtimestamp(cur, tz=VN_TZ)
+    max_age_seconds = max(1, int(max_age_days)) * 86400
     protected = set(str(s).strip() for s in (active_session_source_ids or []) if s)
 
     kb_ids, kb_titles, c04_items, other_items = partition_sources(sources_list)
@@ -270,11 +271,11 @@ def compute_cleanup_plan(
     for item in c04_items:
         sid = item["id"]
         try:
-            src_date = datetime.datetime.strptime(item["date_str"], "%Y%m%d").date()
-            age_days = (today_vn - src_date).days
+            src_dt = datetime.datetime.strptime(f"{item['date_str']}-{item['time_str']}", "%Y%m%d-%H%M").replace(tzinfo=VN_TZ)
+            age_seconds = (now_vn - src_dt).total_seconds()
         except ValueError:
-            age_days = 0
-        if age_days > max_age_days and sid not in protected:
+            age_seconds = 0.0
+        if age_seconds >= max_age_seconds and sid not in protected:
             expired_ids.append(sid)
         else:
             surviving_c04.append(item)

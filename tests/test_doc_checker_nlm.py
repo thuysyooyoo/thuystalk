@@ -173,6 +173,20 @@ class TestDocCheckerNlm(unittest.TestCase):
         self.assertEqual(len(plan["trim_ids"]), 6)
         self.assertEqual(plan["trim_ids"][0], "cccccccc-cccc-cccc-cccc-000000000000")
 
+        # Kiểm mốc chính xác 7 x 24 giờ VN (A3)
+        boundary_now = nlm_mod.datetime.datetime(2026, 11, 25, 10, 0, tzinfo=nlm_mod.VN_TZ).timestamp()
+        boundary_sources = [
+            {"id": KB_UUID_1, "title": "KB_Quy_tac.md"},
+            {"id": "dddddddd-dddd-dddd-dddd-000000000001", "title": "C04_20261118-1001_KEEP11_1.pdf"},  # 6d 23h 59m -> giữ
+            {"id": "dddddddd-dddd-dddd-dddd-000000000002", "title": "C04_20261118-1000_DROP11_1.pdf"},  # đúng 7*24h -> xóa
+            {"id": "dddddddd-dddd-dddd-dddd-000000000003", "title": "C04_20261118-0959_DROP12_1.pdf"},  # 7d 0h 1m -> xóa
+        ]
+        b_plan = nlm_mod.compute_cleanup_plan(boundary_sources, now=boundary_now)
+        self.assertEqual(
+            b_plan["expired_ids"],
+            ["dddddddd-dddd-dddd-dddd-000000000002", "dddddddd-dddd-dddd-dddd-000000000003"],
+        )
+
     def test_usage_thresholds_and_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix="c04_use_") as tmp:
             rt = Path(tmp)
