@@ -566,7 +566,13 @@ def _clean_captured_value(raw: str) -> str:
     m_stop = _STOP_LOOKAHEAD_RE.search(s)
     if m_stop and m_stop.start() > 0:
         s = s[: m_stop.start()].strip(" :：-–|,;")
-    if not s or not re.search(r"[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]", s) or _EMPTY_VALUE_RE.match(s) or _is_known_label(s):
+    if (
+        not s
+        or not re.search(r"[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]", s)
+        or _EMPTY_VALUE_RE.match(s)
+        or re.match(r"^\(\s*[A-Za-z0-9/.\s]{1,14}\s*\)$", s)
+        or _is_known_label(s)
+    ):
         return ""
     return s[:180]
 
@@ -614,6 +620,14 @@ def _extract_hs_codes(raw: str) -> list[str]:
     return [digits for _disp, digits in _extract_hs_pairs_from_text(raw, require_label=False)]
 
 
+def _is_valid_seal(val: str) -> bool:
+    """Số chì hợp lệ phải có cả chữ và số, dài tối thiểu 6 ký tự và không phải mã container 4 chữ + 7 số (A10)."""
+    s = str(val or "").strip().upper()
+    if len(s) < 6 or re.match(r"^[A-Z]{4}\d{7}$", s):
+        return False
+    return any(ch.isalpha() for ch in s) and any(ch.isdigit() for ch in s)
+
+
 def _extract_containers_and_seals(raw: str) -> tuple[list[str], list[str]]:
     text = str(raw or "")
     conts = []
@@ -624,12 +638,12 @@ def _extract_containers_and_seals(raw: str) -> tuple[list[str], list[str]]:
 
     seals = []
     for pat in (
-        r"(?i)Seal\s*(?:No\.?|#)?\s*[:：\-]?\s*([A-Z0-9][A-Z0-9\-]{2,20})",
-        r"(?i)\b[A-Z]{4}\s?\d{7}\s*/\s*([A-Z0-9][A-Z0-9\-]{2,20})\b",
+        r"(?i)\bSeal\s*(?:No\.?|#)?[ \t]*[:：\-]?[ \t]*([A-Z0-9][A-Z0-9\-]{5,20})",
+        r"(?i)\b[A-Z]{4}\s?\d{7}\s*/\s*([A-Z0-9][A-Z0-9\-]{5,20})\b",
     ):
         for m in re.finditer(pat, text):
             val = m.group(1).strip().upper()
-            if val and not re.match(r"^[A-Z]{4}\d{7}$", val) and val not in seals:
+            if _is_valid_seal(val) and val not in seals:
                 seals.append(val)
     return conts, seals
 
@@ -772,7 +786,7 @@ def _extract_fields_from_tables(tables: list, fields: dict[str, Any]):
                 continue
             for cell in row:
                 cell_lines = [ln.strip() for ln in str(cell or "").splitlines() if ln.strip()]
-                if len(cell_lines) < 2:
+                if len(cell_lines) < 2 or _is_known_label(" ".join(cell_lines)):
                     continue
                 idx = 0
                 while idx < len(cell_lines):

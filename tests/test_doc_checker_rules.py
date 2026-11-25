@@ -128,13 +128,13 @@ class TestDocCheckerRules(unittest.TestCase):
             "Seller: TEST ACME MANUFACTURING VIETNAM CO LTD\n"  # bao hàm -> cần xem (không báo khớp)
             "Gross Weight: 1006 KGS\n"  # lệch 6 kg > 5 kg -> lệch
             "Net Weight: 900 KGS\n"
-            "Container No: MSCU1111111 Seal No: SEAL-A\n"
+            "Container No: MSCU1111111 Seal No: SEAL-A1\n"
             "HS Code: 85044090\n"  # trùng 6 số đầu khác 2 số cuối -> cần xem
         )
         bl = (
             "BILL OF LADING\n"
             "B/L No: TEST-BL-99\n"
-            "Container No: MSCU1111111 Seal No: SEAL-B\n"  # lệch seal -> lệch
+            "Container No: MSCU1111111 Seal No: SEAL-B1\n"  # lệch seal -> lệch
         )
         co = (
             "CERTIFICATE OF ORIGIN\n"
@@ -226,6 +226,10 @@ class TestDocCheckerRules(unittest.TestCase):
         self.assertEqual(fields.get("pol"), "Cat Lai, Ho Chi Minh City, Vietnam")
         self.assertEqual(fields.get("pod"), "Busan, Korea")
         self.assertEqual(fields.get("bl_no"), "TESTBL2611-0089")
+        self.assertEqual(fields.get("_gw_kg"), 19530.0)
+        self.assertEqual(fields.get("_cbm_num"), 45.7)
+        self.assertEqual(fields.get("_seals"), ["TS998877"])
+        self.assertNotIn("TOTAL", fields.get("container_seal", ""))
         self.assertEqual(fields.get("_hs_codes"), ["030462"])
         self.assertIn("0304.62", fields.get("goods_hs", ""))
         self.assertNotIn("0304620304", fields.get("goods_hs", ""))
