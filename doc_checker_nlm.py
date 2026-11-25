@@ -856,6 +856,7 @@ def execute_doc_check_ai_stage(
 
     newly_uploaded_ids: list[str] = []
     temp_dir: Path | None = None
+    conv_id: str = ""
 
     def _rollback_turn():
         if newly_uploaded_ids:
@@ -986,12 +987,18 @@ def execute_doc_check_ai_stage(
         )
 
         rc, q_out, _q_err = nlm_runner(cmd, timeout=query_timeout + 10.0)
+        try:
+            raw_answer, extracted_conv, parsed_json = _extract_query_json_answer(q_out)
+        except Exception:
+            raw_answer, extracted_conv, parsed_json = "", "", {}
+        if extracted_conv:
+            conv_id = extracted_conv
+
         if time.monotonic() >= deadline_mono:
             raise TimeoutError("AI deadline exceeded after query")
         if rc != 0:
             raise RuntimeError(f"nlm query failed rc={rc}")
 
-        raw_answer, conv_id, parsed_json = _extract_query_json_answer(q_out)
         allowed_set = set(target_source_ids)
         iso_ok, iso_reason, no_cits = check_answer_isolation(parsed_json, allowed_set)
         if not iso_ok:
@@ -1002,9 +1009,6 @@ def execute_doc_check_ai_stage(
 
         if no_cits:
             logger.info("C04 AI answer without citations (allowed).")
-
-        if conv_id:
-            chat_deleter(nb_id, conv_id)
 
         final_answer = postprocess_doc_check_answer(
             raw_answer,
@@ -1037,5 +1041,10 @@ def execute_doc_check_ai_stage(
         _rollback_turn()
         return {"aiStatus": "ai_error", "analysis": "", "aiPausedUntil": 0.0}
     finally:
+        if conv_id:
+            try:
+                chat_deleter(nb_id, conv_id)
+            except Exception as exc:
+                logger.warning("DocCheck chat delete failed (%s)", type(exc).__name__)
         if temp_dir and temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)

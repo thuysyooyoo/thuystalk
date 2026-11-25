@@ -252,6 +252,8 @@ class TestDocCheckerNlm(unittest.TestCase):
                     }), ""
                 return 1, "", "unknown"
 
+            deleted_chats = []
+
             out = nlm_mod.execute_doc_check_ai_stage(
                 job_id="JOB_1",
                 session_id="SESS_1",
@@ -270,9 +272,10 @@ class TestDocCheckerNlm(unittest.TestCase):
                 notebook_id=NB_UUID,
                 runtime_dir=rt,
                 nlm_runner=_mock_nlm,
-                chat_deleter=lambda *a: True,
+                chat_deleter=lambda nb, cid: deleted_chats.append((nb, cid)) or True,
             )
             self.assertEqual(out["aiStatus"], "ai_paused")
+            self.assertEqual(deleted_chats, [(NB_UUID, "CONV_1")])
             self.assertTrue(refunded)
             self.assertTrue((rt / "c04_ai_paused.json").exists())
             self.assertEqual(sessions["SESS_1"]["source_ids"], [])
@@ -288,6 +291,54 @@ class TestDocCheckerNlm(unittest.TestCase):
             self.assertEqual(real_del["deleted"], [UP_UUID_2])
             dry_after = xoa_so_c04.early_delete_for_email("TEST_user@example.com", dry_run=True, runtime_dir=rt, nlm_runner=_mock_nlm)
             self.assertEqual(len(dry_after["matched"]), 0)
+
+    def test_chat_deleted_in_finally_on_timeout_and_empty_answer(self):
+        """A4: luôn xóa conv_id trong finally dù quá giờ sau khi hỏi hoặc câu trả lời rỗng."""
+        for scenario in ("timeout_after_query", "empty_answer"):
+            with tempfile.TemporaryDirectory(prefix=f"c04_a4_{scenario}_") as tmp:
+                rt = Path(tmp)
+                lock = threading.Lock()
+                sessions = {"S1": {"session_id": "S1", "source_ids": [UP_UUID_1], "source_names": {UP_UUID_1: "TEST.txt"}, "turns": [], "last_used_at": time.time()}}
+                jobs = {"J1": {"job_id": "J1", "status": "rules_done", "uploadDone": 0, "uploadTotal": 0}}
+                in_flight: set[str] = set()
+                deleted_chats = []
+
+                def _mock_nlm(args, timeout=30.0):
+                    if args[:2] == ["nlm", "usage"]:
+                        return 0, json.dumps({"windows": [{"window": "rolling", "percent_remaining": 80.0}, {"window": "weekly", "percent_remaining": 80.0}]}), ""
+                    if args[:3] == ["nlm", "source", "list"]:
+                        return 0, json.dumps([{"id": KB_UUID_1, "title": "KB_Doc.md"}, {"id": UP_UUID_1, "title": "C04_20261125-1000_AAAAAA_1.txt"}]), ""
+                    if args[:3] == ["nlm", "query", "notebook"]:
+                        if scenario == "timeout_after_query":
+                            time.sleep(0.25)
+                            return 0, json.dumps({"answer": "Late", "conversation_id": "CONV_TIMEOUT", "sources_used": [KB_UUID_1]}), ""
+                        return 0, json.dumps({"answer": "   ", "conversation_id": "CONV_EMPTY", "sources_used": [KB_UUID_1]}), ""
+                    return 1, "", "unknown"
+
+                out = nlm_mod.execute_doc_check_ai_stage(
+                    job_id="J1",
+                    session_id="S1",
+                    mode="ai",
+                    notes="TEST A4",
+                    upload_items=[],
+                    rule_result=None,
+                    identity={"uid": "U1", "email": "test@example.com"},
+                    lock=lock,
+                    jobs_map=jobs,
+                    sessions_map=sessions,
+                    in_flight_set=in_flight,
+                    rebuild_active_fn=lambda: None,
+                    refund_fn=lambda: None,
+                    base_postprocessor=lambda s: s,
+                    notebook_id=NB_UUID,
+                    runtime_dir=rt,
+                    deadline_seconds=0.15 if scenario == "timeout_after_query" else 30.0,
+                    nlm_runner=_mock_nlm,
+                    chat_deleter=lambda nb, cid: deleted_chats.append((scenario, nb, cid)) or True,
+                )
+                self.assertEqual(out["aiStatus"], "ai_error")
+                expected_cid = "CONV_TIMEOUT" if scenario == "timeout_after_query" else "CONV_EMPTY"
+                self.assertEqual(deleted_chats, [(scenario, NB_UUID, expected_cid)])
 
 
 if __name__ == "__main__":
