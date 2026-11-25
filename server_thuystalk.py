@@ -2353,16 +2353,17 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             return False
 
         # Nếu có tệp mà chưa giữ Semaphore(2) ở bước header (do payload <= 4096 bytes), giữ ngay tại đây
-        need_local_slot = bool(files_in) and not worker_slot_acquired
-        if need_local_slot:
+        local_slot_held = False
+        if bool(files_in) and not worker_slot_acquired:
             if not _DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False):
                 self._send_json(
                     429,
                     {"ok": False, "error_code": "doccheck_busy", "error": "Hệ thống đang bận, bạn thử lại sau ít phút."},
                 )
                 return False
-            worker_slot_acquired = True
+            local_slot_held = True
 
+        handed_bg = False
         decoded_files = []
         total_decoded_bytes = 0
         try:
@@ -2549,11 +2550,11 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 }
                 _prune_doc_check_state_locked(now)
 
-            # Bàn giao Semaphore cho luồng nền; nếu không có tệp mới thì nhả ngay nếu có giữ
-            worker_for_bg = worker_slot_acquired if bool(decoded_files) else False
-            if not decoded_files and worker_slot_acquired:
+            # Bàn giao Semaphore cho luồng nền nếu có tệp mới; mọi nhánh trả sớm trước đây tự nhả qua finally
+            worker_for_bg = bool(decoded_files) and (worker_slot_acquired or local_slot_held)
+            if not worker_for_bg and local_slot_held:
                 _DOC_CHECK_WORKER_SEMAPHORE.release()
-                worker_slot_acquired = False
+                local_slot_held = False
 
             bg = threading.Thread(
                 target=_execute_doc_check_job_worker,
@@ -2576,6 +2577,8 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 daemon=True,
             )
             bg.start()
+            if worker_for_bg:
+                handed_bg = True
 
             self._send_json(
                 200,
@@ -2590,11 +2593,11 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                     "modeReason": mode_reason,
                 },
             )
-            return True
-        except Exception:
-            if need_local_slot and worker_slot_acquired:
+            # Chỉ báo do_POST không release nếu preflight đã giữ slot và vừa bàn giao hẳn cho bg
+            return bool(worker_for_bg and worker_slot_acquired)
+        finally:
+            if not handed_bg and local_slot_held:
                 _DOC_CHECK_WORKER_SEMAPHORE.release()
-            raise
 
     def handle_doc_check_send(self, payload: dict, identity: dict):
         """POST /api/doc-check/send: gửi bảo mật bộ chứng từ tới thuystalk.official@gmail.com (D-05, R3-12, R6-13)."""

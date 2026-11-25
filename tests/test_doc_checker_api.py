@@ -421,10 +421,51 @@ class TestDocCheckerApi(unittest.TestCase):
             st, _ = self._req(
                 "POST",
                 "/api/doc-check/send",
-                {"name": "TEST 4", "phone": "0901234567", "consent": True, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                {"name": "TEST 4", "phone": "0901234567", "consent": True, "consentVersion": 2, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
                 headers={"Authorization": "Bearer TOK_S"},
             )
             self.assertEqual(st, 429)
+
+    def test_worker_semaphore_not_leaked_after_rejected_small_requests(self):
+        """A1: 3 yêu cầu nhỏ (<= 4096 B) bị từ chối ở mọi nhánh đều nhả Semaphore(2); lần 4 hợp lệ phải được 200."""
+        small_txt = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: TEST-A1\n").decode("ascii")
+        # Tạo sẵn phiên rồi làm đầy 8 tệp để kích hoạt 413 session_full với yêu cầu nhỏ
+        st, d_init = self._req(
+            "POST",
+            "/api/doc-check/analyze",
+            {"files": [{"name": f"TEST_{i}.txt", "contentBase64": small_txt} for i in range(8)]},
+        )
+        self.assertEqual(st, 200)
+        self._wait_job_done(d_init["jobId"])
+
+        # 3 yêu cầu nhỏ bị từ chối: đuôi .exe (400), base64 sai (400), session_full (413)
+        st_exe, _ = self._req("POST", "/api/doc-check/analyze", {"files": [{"name": "TEST.exe", "contentBase64": small_txt}]})
+        self.assertEqual(st_exe, 400)
+        st_b64, _ = self._req("POST", "/api/doc-check/analyze", {"files": [{"name": "TEST.txt", "contentBase64": "!!!not_base64!!!"}]})
+        self.assertEqual(st_b64, 400)
+        st_full, d_full = self._req(
+            "POST",
+            "/api/doc-check/analyze",
+            {"session": d_init["session"], "files": [{"name": "TEST_9.txt", "contentBase64": small_txt}]},
+        )
+        self.assertEqual(st_full, 413)
+        self.assertEqual(d_full.get("error_code"), "session_full")
+
+        # Lần thứ 4 hợp lệ -> phải trả 200 OK (không bị 429 doccheck_busy)
+        st_ok, d_ok = self._req("POST", "/api/doc-check/analyze", {"files": [{"name": "TEST_ok.txt", "contentBase64": small_txt}]})
+        self.assertEqual(st_ok, 200)
+        self._wait_job_done(d_ok["jobId"])
+
+        # Kiểm thêm trường hợp payload > 4096 bytes nhưng files=[] (trên IP khác để không đụng trần 2 lượt/ngày) -> không rò preflight slot
+        pad_str = "x" * 4500
+        for idx, hdr in enumerate([{"CF-Connecting-IP": "203.0.113.51"}, {"CF-Connecting-IP": "203.0.113.52"}, {"CF-Connecting-IP": "203.0.113.53"}]):
+            st_n, d_n = self._req("POST", "/api/doc-check/analyze", {"notes": f"TEST {idx}", "_pad": pad_str}, headers=hdr)
+            self.assertEqual(st_n, 200)
+            self._wait_job_done(d_n["jobId"])
+        self.assertTrue(srv._DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False))
+        self.assertTrue(srv._DOC_CHECK_WORKER_SEMAPHORE.acquire(blocking=False))
+        srv._DOC_CHECK_WORKER_SEMAPHORE.release()
+        srv._DOC_CHECK_WORKER_SEMAPHORE.release()
 
 
 if __name__ == "__main__":
