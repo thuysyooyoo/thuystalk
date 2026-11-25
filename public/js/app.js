@@ -4216,10 +4216,10 @@
     let selectedRouteId = "";
 
     const DOCCHECK_ROUTE_ID = "nb-doc-check";
-    const DOCCHECK_ALLOWED_EXT = new Set(["pdf", "xlsx", "docx", "txt", "jpg", "jpeg", "png", "webp"]);
+    const DOCCHECK_ALLOWED_EXT = new Set(["pdf", "docx", "xlsx", "csv", "txt", "md", "jpg", "jpeg", "png", "webp"]);
     const DOCCHECK_IMAGE_EXT = new Set(["jpg", "jpeg", "png", "webp"]);
     const DOCCHECK_MAX_FILES = 8;
-    const DOCCHECK_MAX_FILE_BYTES = 5 * 1024 * 1024;
+    const DOCCHECK_MAX_FILE_BYTES = 8 * 1024 * 1024;
     const DOCCHECK_MAX_TOTAL_BYTES = 14 * 1024 * 1024;
     const DOCCHECK_MAX_NOTES = 500;
 
@@ -4478,7 +4478,7 @@
         <div class="ai-popup-msgs" id="docCheckPopupMessages" style="display:none;">
           <div class="chat-bubble chat-bubble-ai" id="docCheckWelcomeBubble">
             <div class="chat-msg-text">
-              <p class="ai-chat-p">Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · mỗi tệp ≤ 5 MB, tổng ≤ 14 MB) rồi bấm <strong>Gửi</strong> để kiểm tra đối chiếu 12 tiêu chí.</p>
+              <p class="ai-chat-p">Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) rồi bấm <strong>Gửi</strong> để kiểm tra đối chiếu 12 tiêu chí.</p>
             </div>
           </div>
         </div>
@@ -4520,7 +4520,7 @@
             <div id="docCheckProgressText" class="doccheck-progress-text">Đang chuẩn bị...</div>
           </div>
           <div class="ai-popup-input-flex" id="popupInputFlex" style="display:none;">
-            <input type="file" id="docCheckPopupFileInput" multiple accept=".pdf,.xlsx,.docx,.txt,.jpg,.jpeg,.png,.webp" hidden />
+            <input type="file" id="docCheckPopupFileInput" multiple accept=".pdf,.docx,.xlsx,.csv,.txt,.md,.jpg,.jpeg,.png,.webp" hidden />
             <button type="button" id="docCheckAttachBtn" class="doccheck-attach-btn" style="display:none;">+ Tệp</button>
             <div class="ai-popup-textarea-wrap">
               <textarea id="popupAiQueryInput" class="ai-popup-textarea" rows="1" autocomplete="off"></textarea>
@@ -4814,7 +4814,7 @@
       if (docCheckMsgsEl) {
         docCheckMsgsEl.innerHTML =
           `<div class="chat-bubble chat-bubble-ai">` +
-          `<div class="chat-msg-text"><p class="ai-chat-p">Đã mở bộ chứng từ mới. Chọn hoặc kéo thả tối đa 8 tệp (PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP) để kiểm tra.</p></div>` +
+          `<div class="chat-msg-text"><p class="ai-chat-p">Đã mở bộ chứng từ mới. Chọn hoặc kéo thả tối đa 8 tệp (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) để kiểm tra.</p></div>` +
           `</div>`;
       }
       renderDocCheckChips();
@@ -4834,7 +4834,7 @@
           continue;
         }
         if ((f.size || 0) <= 0 || f.size > DOCCHECK_MAX_FILE_BYTES) {
-          skipped.push(`${f.name}: kích thước phải từ 1 B đến 5 MB`);
+          skipped.push(`${f.name}: kích thước phải từ 1 B đến 8 MB`);
           continue;
         }
         if (existingCount + 1 > DOCCHECK_MAX_FILES) {
@@ -5116,8 +5116,6 @@
           session: docCheckState.sessionId || null,
           tradeType: docCheckTradeSelect ? docCheckTradeSelect.value : "Nhập khẩu",
           notes: notesRaw,
-          consentProcessing: isDocCheckLoggedIn() && !docCheckState.consentDeferred && !docCheckState.consentUpdateRequired,
-          consentVersion: 2,
           files: encodedFiles
         };
         const res = await docCheckPostJsonXhr("/api/doc-check/analyze", payload, (pct) => {
@@ -5285,7 +5283,7 @@
         ? (isEn ? "STEP 2 · UPLOAD DOCUMENTS & OPTIONAL QUESTION" : "BƯỚC 2 · ĐÍNH KÈM BỘ CHỨNG TỪ & CÂU HỎI")
         : (isEn ? "STEP 2 · ENTER YOUR QUESTION" : "BƯỚC 2 · NHẬP CÂU HỎI ĐÚNG KHO ĐÃ CHỌN"));
       setText("popupInputHintLeft", isDocE
-        ? (isEn ? "PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · max 5 MB/file" : "Hỗ trợ PDF, XLSX, DOCX, TXT, JPG, PNG, WEBP · ≤ 5 MB/tệp")
+        ? (isEn ? "PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · max 8 MB/file" : "Hỗ trợ PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · ≤ 8 MB/tệp")
         : (isEn ? "Max 600 characters · Shift+Enter for new line" : "Tối đa 600 ký tự · Shift+Enter xuống dòng"));
       setText(
         "popupWelcomeText",
