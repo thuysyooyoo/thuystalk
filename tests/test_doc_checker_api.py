@@ -52,6 +52,8 @@ class TestDocCheckerApi(unittest.TestCase):
             srv._DOC_CHECK_GUEST_DAILY.clear()
             srv._DOC_CHECK_USER_DAILY.clear()
             srv._DOC_CHECK_AI_SITE_DAILY.clear()
+            srv._DOC_CHECK_SEND_UID_HOURLY.clear()
+            srv._DOC_CHECK_SEND_GLOBAL_DAILY.clear()
             srv._DOC_CHECK_SESSIONS.clear()
             srv._DOC_CHECK_JOBS.clear()
             srv._ACTIVE_SESSION_SOURCE_IDS.clear()
@@ -302,6 +304,107 @@ class TestDocCheckerApi(unittest.TestCase):
             )
             self.assertEqual(st, 409)
             self.assertEqual(res_exp.get("error_code"), "session_expired")
+
+    def test_doc_check_send_mock_smtp(self):
+        fake_user = (True, 200, {"uid": "TEST_UID_SEND", "email": "test.sender@example.com"}, "")
+        pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"
+        pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+
+        # 1. Thiếu token -> 401
+        st, _ = self._req("POST", "/api/doc-check/send", {"name": "TEST", "phone": "0900000000", "consent": True, "files": []})
+        self.assertEqual(st, 401)
+
+        sent_messages = []
+
+        class _FakeSmtp:
+            def sendmail(self, sender, rcpts, raw_msg):
+                sent_messages.append((sender, rcpts, raw_msg))
+
+            def quit(self):
+                pass
+
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 2)), \
+             mock.patch.object(srv, "_get_smtp_config", return_value={"host": "smtp.test", "port": 465, "sender": "thuystalk.official@gmail.com", "app_password": "TEST_APP_PASS"}), \
+             mock.patch.object(srv, "_open_smtp_connection", side_effect=lambda timeout=18: (_FakeSmtp(), "thuystalk.official@gmail.com")):
+
+            # 2. Thiếu đồng ý -> 400
+            st, _ = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {"name": "TEST Nguyen", "phone": "0901234567", "consent": False, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 400)
+
+            # 3. Tạo phiên qua analyze để có hash khớp
+            st, res_a = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": "TEST_chungtu.pdf", "contentBase64": pdf_b64}]},
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 200)
+            sess_id = res_a["session"]
+            self._wait_job_done(res_a["jobId"])
+
+            # 4. Gửi thật (SMTP giả) khớp hash + chèn CR/LF vào tên -> phải sạch header
+            st, res_s = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {
+                    "name": "TEST Khach\r\nBcc: evil@attacker.com",
+                    "phone": "0901234567",
+                    "notes": "TEST can kiem",
+                    "consent": True,
+                    "consentVersion": 2,
+                    "session": sess_id,
+                    "files": [{"name": "TEST_chungtu.pdf", "contentBase64": pdf_b64}],
+                },
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(res_s["attachedSessionResults"])
+            self.assertEqual(len(sent_messages), 1)
+            _sender, rcpts, raw_eml = sent_messages[0]
+            self.assertEqual(rcpts, ["thuystalk.official@gmail.com"])
+            self.assertNotIn("Bcc: evil@attacker.com\r\n", raw_eml)
+            self.assertIn("Reply-To: test.sender@example.com", raw_eml)
+            self.assertIn("Content-Type: application/pdf", raw_eml)
+
+            # 5. Đổi tệp -> không khớp phiên, vẫn gửi kèm ghi chú
+            other_b64 = base64.b64encode(b"%PDF-1.4\nOTHER\n").decode("ascii")
+            st, res_s2 = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {
+                    "name": "TEST Khach 2",
+                    "phone": "0901234567",
+                    "consent": True,
+                    "consentVersion": 2,
+                    "session": sess_id,
+                    "files": [{"name": "TEST_other.pdf", "contentBase64": other_b64}],
+                },
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(res_s2["attachedSessionResults"])
+
+            # 6. Lần 3 thành công, lần 4 vượt trần 3/giờ -> 429
+            st, _ = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {"name": "TEST 3", "phone": "0901234567", "consent": True, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 200)
+            st, _ = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {"name": "TEST 4", "phone": "0901234567", "consent": True, "files": [{"name": "TEST.pdf", "contentBase64": pdf_b64}]},
+                headers={"Authorization": "Bearer TOK_S"},
+            )
+            self.assertEqual(st, 429)
 
 
 if __name__ == "__main__":

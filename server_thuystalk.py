@@ -89,6 +89,21 @@ _DOC_CHECK_HOURLY_HITS = {}
 _DOC_CHECK_GUEST_DAILY = {}
 _DOC_CHECK_USER_DAILY = {}
 _DOC_CHECK_AI_SITE_DAILY = {}
+_DOC_CHECK_SEND_UID_HOURLY = {}
+_DOC_CHECK_SEND_GLOBAL_DAILY = {}
+_DOC_CHECK_SEND_MIME_MAP = {
+    ".pdf": ("application", "pdf"),
+    ".docx": ("application", "vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ".xlsx": ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ".csv": ("text", "csv"),
+    ".txt": ("text", "plain"),
+    ".md": ("text", "markdown"),
+    ".jpg": ("image", "jpeg"),
+    ".jpeg": ("image", "jpeg"),
+    ".png": ("image", "png"),
+    ".webp": ("image", "webp"),
+}
+_SAFE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
 _DOC_CHECK_SESSIONS = {}
 _DOC_CHECK_JOBS = {}
 _ACTIVE_SESSION_SOURCE_IDS = set()
@@ -1245,15 +1260,16 @@ def _rebuild_active_session_source_ids_locked():
 
 def _prune_doc_check_state_locked(now: float):
     hour_cutoff = now - 3600.0
-    for key in list(_DOC_CHECK_HOURLY_HITS.keys()):
-        kept = [ts for ts in _DOC_CHECK_HOURLY_HITS[key] if ts >= hour_cutoff]
-        if kept:
-            _DOC_CHECK_HOURLY_HITS[key] = kept
-        else:
-            _DOC_CHECK_HOURLY_HITS.pop(key, None)
+    for hourly_map in (_DOC_CHECK_HOURLY_HITS, _DOC_CHECK_SEND_UID_HOURLY):
+        for key in list(hourly_map.keys()):
+            kept = [ts for ts in hourly_map[key] if ts >= hour_cutoff]
+            if kept:
+                hourly_map[key] = kept
+            else:
+                hourly_map.pop(key, None)
 
     today_vn = _vn_day_key(now)
-    for daily_map in (_DOC_CHECK_GUEST_DAILY, _DOC_CHECK_USER_DAILY, _DOC_CHECK_AI_SITE_DAILY):
+    for daily_map in (_DOC_CHECK_GUEST_DAILY, _DOC_CHECK_USER_DAILY, _DOC_CHECK_AI_SITE_DAILY, _DOC_CHECK_SEND_GLOBAL_DAILY):
         for dk in list(daily_map.keys()):
             if dk != today_vn:
                 daily_map.pop(dk, None)
@@ -1874,6 +1890,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             "/api/device/send-code",
             "/api/device/verify",
             "/api/doc-check/analyze",
+            "/api/doc-check/send",
             "/api/doc-check/end",
             "/api/parse-doc-training",
         }
@@ -1926,7 +1943,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.close_connection = True
                 self._send_json(status_code, {"ok": False, "error": auth_msg})
                 return
-        elif parsed.path in ("/api/device/send-code", "/api/device/verify"):
+        elif parsed.path in ("/api/device/send-code", "/api/device/verify", "/api/doc-check/send"):
             auth_ok, status_code, auth_res = self._verify_learner_token()
             if not auth_ok:
                 self.close_connection = True
@@ -1961,6 +1978,8 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 handed_off = self.handle_doc_check_analyze(payload, doc_preflight, worker_slot_acquired)
                 if handed_off:
                     worker_slot_acquired = False
+            elif parsed.path == "/api/doc-check/send":
+                self.handle_doc_check_send(payload, learner_identity)
             elif parsed.path == "/api/doc-check/end":
                 self.handle_doc_check_end(payload)
             elif parsed.path == "/api/parse-doc-training":
@@ -2990,6 +3009,226 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             if need_local_slot and worker_slot_acquired:
                 _DOC_CHECK_WORKER_SEMAPHORE.release()
             raise
+
+    def handle_doc_check_send(self, payload: dict, identity: dict):
+        """POST /api/doc-check/send: gửi bảo mật bộ chứng từ tới thuystalk.official@gmail.com (D-05, R3-12, R6-13)."""
+        uid = str((identity or {}).get("uid") or "").strip()
+        account_email = str((identity or {}).get("email") or "").strip().lower()
+        if not uid or not account_email:
+            self._send_json(401, {"ok": False, "error": "Thiếu thông tin tài khoản xác thực."})
+            return
+
+        name = str(payload.get("name") or "").replace("\r", " ").replace("\n", " ").strip()
+        phone = str(payload.get("phone") or "").replace("\r", " ").replace("\n", " ").strip()
+        notes = str(payload.get("notes") or "").strip()[:2500]
+        consent = payload.get("consent") is True
+        consent_ver_raw = payload.get("consentVersion")
+        sess_in = str(payload.get("session") or "").strip()
+        files_in = payload.get("files")
+
+        if len(name) < 2 or len(phone) < 7:
+            self._send_json(400, {"ok": False, "error": "Vui lòng nhập đầy đủ Họ tên và Số điện thoại / Zalo."})
+            return
+        if not consent:
+            self._send_json(400, {"ok": False, "error": "Bạn cần tích đồng ý điều khoản gửi bộ chứng từ cho Thúy."})
+            return
+        if consent_ver_raw is None or str(consent_ver_raw).strip() == "":
+            consent_ver_str = str(CURRENT_PRIVACY_CONSENT_VERSION)
+        else:
+            consent_ver_str = re.sub(r"[\r\n]+", "", str(consent_ver_raw).strip())[:32]
+
+        if not isinstance(files_in, list) or not files_in:
+            self._send_json(400, {"ok": False, "error": "Vui lòng đính kèm ít nhất 1 tệp chứng từ."})
+            return
+        if len(files_in) > DOC_CHECK_MAX_FILES:
+            self._send_json(400, {"ok": False, "error": f"Tối đa {DOC_CHECK_MAX_FILES} tệp cho mỗi lần gửi."})
+            return
+
+        decoded_files = []
+        total_decoded_bytes = 0
+        for idx, f_item in enumerate(files_in, start=1):
+            if not isinstance(f_item, dict):
+                self._send_json(400, {"ok": False, "error": f"Dữ liệu tệp thứ {idx} không hợp lệ."})
+                return
+            raw_name = f_item.get("name") or f_item.get("filename")
+            fname = _sanitize_doc_filename(raw_name, fallback=f"chung-tu-{idx}.bin")
+            ext = Path(fname).suffix.lower()
+            if ext not in DOC_CHECK_ALLOWED_EXTENSIONS:
+                self._send_json(400, {"ok": False, "error": f"Tệp '{fname}' có định dạng không được hỗ trợ."})
+                return
+            try:
+                raw_bytes = _decode_uploaded_base64(f_item.get("contentBase64"), max_bytes=DOC_CHECK_MAX_SINGLE_FILE_BYTES)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": f"Tệp '{fname}': {exc}"})
+                return
+            sec_err = doc_checker_worker.validate_file_security(fname, raw_bytes)
+            if sec_err:
+                self._send_json(400, {"ok": False, "error": f"Tệp '{fname}': {sec_err}."})
+                return
+            total_decoded_bytes += len(raw_bytes)
+            if total_decoded_bytes > DOC_CHECK_MAX_TOTAL_FILE_BYTES:
+                self._send_json(413, {"ok": False, "error": "Tổng dung lượng bộ chứng từ vượt quá 14 MB."})
+                return
+            decoded_files.append({
+                "filename": fname,
+                "ext": ext,
+                "bytes": raw_bytes,
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            })
+
+        now = time.time()
+        today_vn = _vn_day_key(now)
+        uid_hourly_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_SEND_HOURLY", 3)
+        site_daily_limit = _get_positive_int_env("THUYSTALK_DOCCHECK_SEND_DAILY", 20)
+
+        matched_rule_result = None
+        matched_turns = []
+        incoming_hashes = {f["sha256"] for f in decoded_files}
+
+        with _DOC_CHECK_LOCK:
+            _prune_doc_check_state_locked(now)
+            u_hits = _DOC_CHECK_SEND_UID_HOURLY.setdefault(uid, [])
+            if len(u_hits) >= uid_hourly_limit:
+                self._send_json(429, {"ok": False, "error": "Bạn đã gửi bộ chứng từ quá 3 lần trong 1 giờ. Vui lòng thử lại sau."})
+                return
+            g_hits = _DOC_CHECK_SEND_GLOBAL_DAILY.setdefault(today_vn, [])
+            if len(g_hits) >= site_daily_limit:
+                self._send_json(429, {"ok": False, "error": "Hệ thống đã đạt giới hạn gửi thư trong ngày. Vui lòng thử lại vào ngày mai."})
+                return
+            u_hits.append(now)
+            g_hits.append(now)
+
+            if sess_in:
+                sess = _DOC_CHECK_SESSIONS.get(sess_in)
+                if (
+                    sess
+                    and sess.get("actor_type") == "user"
+                    and sess.get("actor_key") == uid
+                    and sess.get("file_hashes")
+                    and incoming_hashes == set(sess.get("file_hashes") or set())
+                ):
+                    matched_rule_result = sess.get("latest_rule_result")
+                    matched_turns = list(sess.get("turns") or [])[-10:]
+
+        now_vn_str = datetime.datetime.fromtimestamp(now, tz=VN_TZ).strftime("%d/%m/%Y %H:%M:%S")
+        safe_name_subj = re.sub(r"[\r\n]+", " ", name)[:60]
+        safe_phone_subj = re.sub(r"[\r\n]+", " ", phone)[:30]
+        subject = f"[ThuysTalk · Bộ chứng từ] {safe_name_subj} ({safe_phone_subj}) - {len(decoded_files)} tệp"
+
+        smtp_cfg = _get_smtp_config()
+        if not smtp_cfg["app_password"]:
+            with _DOC_CHECK_LOCK:
+                if now in _DOC_CHECK_SEND_UID_HOURLY.get(uid, []):
+                    _DOC_CHECK_SEND_UID_HOURLY[uid].remove(now)
+                if now in _DOC_CHECK_SEND_GLOBAL_DAILY.get(today_vn, []):
+                    _DOC_CHECK_SEND_GLOBAL_DAILY[today_vn].remove(now)
+            self._send_json(503, {"ok": False, "error": "Không thể gửi thư lúc này, vui lòng thử lại sau."})
+            return
+
+        msg = MIMEMultipart("mixed")
+        msg["From"] = f"ThuysTalk Doc Auditor <{smtp_cfg['sender']}>"
+        msg["To"] = DOC_AUDIT_RECEIVER
+        msg["Subject"] = str(Header(subject, "utf-8"))
+        if "\r" not in account_email and "\n" not in account_email and _SAFE_EMAIL_RE.match(account_email):
+            msg["Reply-To"] = account_email
+
+        file_rows = "".join(
+            f"<li><strong>{html.escape(f['filename'])}</strong> ({len(f['bytes']):,} bytes)</li>"
+            for f in decoded_files
+        )
+
+        if matched_rule_result is not None or matched_turns:
+            rule_summary_html = ""
+            if isinstance(matched_rule_result, dict):
+                crit_rows = []
+                for c in matched_rule_result.get("criteria") or []:
+                    vals_str = "; ".join(f"{k}: {v}" for k, v in (c.get("giaTriTheoChungTu") or {}).items())
+                    crit_rows.append(
+                        f"<tr>"
+                        f"<td style='padding:5px;border:1px solid #E5E7EB;'>{html.escape(str(c.get('tieuChi') or ''))}</td>"
+                        f"<td style='padding:5px;border:1px solid #E5E7EB;'><strong>{html.escape(str(c.get('trangThai') or ''))}</strong></td>"
+                        f"<td style='padding:5px;border:1px solid #E5E7EB;'>{html.escape(vals_str)}</td>"
+                        f"<td style='padding:5px;border:1px solid #E5E7EB;'>{html.escape(str(c.get('ghiChu') or ''))}</td>"
+                        f"</tr>"
+                    )
+                rule_summary_html = (
+                    f"<p><strong>{html.escape(str(matched_rule_result.get('summary') or ''))}</strong></p>"
+                    "<table style='width:100%;border-collapse:collapse;font-size:12px;margin-bottom:12px;'>"
+                    "<thead><tr style='background:#F3F4F6;'>"
+                    "<th style='padding:5px;border:1px solid #E5E7EB;text-align:left;'>Tiêu chí</th>"
+                    "<th style='padding:5px;border:1px solid #E5E7EB;text-align:left;'>Trạng thái</th>"
+                    "<th style='padding:5px;border:1px solid #E5E7EB;text-align:left;'>Giá trị</th>"
+                    "<th style='padding:5px;border:1px solid #E5E7EB;text-align:left;'>Ghi chú</th>"
+                    "</tr></thead><tbody>" + "".join(crit_rows) + "</tbody></table>"
+                )
+            turns_html = ""
+            if matched_turns:
+                turn_blocks = []
+                for idx_t, t in enumerate(matched_turns, start=1):
+                    q_esc = html.escape(str(t.get("question") or ""))
+                    a_esc = html.escape(str(t.get("answer") or "")).replace("\n", "<br>")
+                    turn_blocks.append(f"<div style='margin-bottom:10px;'><strong>Lượt #{idx_t} — Hỏi:</strong> {q_esc}<br><strong>AI:</strong> {a_esc}</div>")
+                turns_html = "<h4 style='margin:10px 0 6px;color:#0D4738;'>Nhận xét AI trong phiên:</h4>" + "".join(turn_blocks)
+            analysis_section = rule_summary_html + turns_html
+        else:
+            analysis_section = "<p><em>Chưa kèm kết quả đối chiếu (tệp đã đổi hoặc phiên đã kết thúc).</em></p>"
+
+        html_body = (
+            "<div style='font-family:Arial,Helvetica,sans-serif;max-width:760px;margin:0 auto;color:#111827;line-height:1.55;'>"
+            "<div style='background:#0D4738;color:#FFFFFF;padding:18px 22px;border-radius:12px 12px 0 0;'>"
+            "<div style='font-size:12px;letter-spacing:0.06em;color:#FDBA74;font-weight:700;'>HỒ SƠ BỘ CHỨNG TỪ TỪ KHO E · THUYSTALK</div>"
+            f"<h2 style='margin:6px 0 0;font-size:18px;'>Khách hàng: {html.escape(name)}</h2>"
+            "</div>"
+            "<div style='border:1px solid #D1D5DB;border-top:none;padding:20px 22px;border-radius:0 0 12px 12px;background:#FFFFFF;'>"
+            "<table style='width:100%;border-collapse:collapse;margin-bottom:16px;font-size:14px;'>"
+            f"<tr><td style='padding:6px 0;width:160px;color:#4B5563;'><strong>Điện thoại / Zalo:</strong></td><td><strong>{html.escape(phone)}</strong></td></tr>"
+            f"<tr><td style='padding:6px 0;color:#4B5563;'><strong>Email tài khoản:</strong></td><td>{html.escape(account_email)}</td></tr>"
+            f"<tr><td style='padding:6px 0;color:#4B5563;'><strong>Thời gian gửi:</strong></td><td>{html.escape(now_vn_str)} (UTC+7)</td></tr>"
+            f"<tr><td style='padding:6px 0;color:#4B5563;vertical-align:top;'><strong>Ghi chú khách hàng:</strong></td><td>{html.escape(notes or '(Không có)')}</td></tr>"
+            "</table>"
+            f"<p style='font-size:12px;color:#374151;background:#ECFDF5;padding:8px 12px;border-radius:6px;'>"
+            f"Khách đồng ý lúc {html.escape(now_vn_str)} (UTC+7), điều khoản phiên bản {html.escape(consent_ver_str)}.</p>"
+            f"<h3 style='color:#0D4738;margin:14px 0 6px;'>Danh sách {len(decoded_files)} chứng từ đính kèm:</h3>"
+            f"<ul style='margin:0 0 16px 18px;padding:0;font-size:13px;'>{file_rows}</ul>"
+            "<h3 style='color:#0D4738;margin:14px 0 8px;'>Kết quả đối chiếu sơ bộ của phiên:</h3>"
+            f"<div style='background:#F9FAFB;border:1px solid #E5E7EB;border-left:4px solid #F47A20;padding:14px;border-radius:8px;font-size:13px;'>{analysis_section}</div>"
+            "</div></div>"
+        )
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+        for f in decoded_files:
+            maintype, subtype = _DOC_CHECK_SEND_MIME_MAP.get(f["ext"], ("application", "octet-stream"))
+            part = MIMEBase(maintype, subtype)
+            part.set_payload(f["bytes"])
+            encoders.encode_base64(part)
+            part.add_header("Content-Disposition", "attachment", filename=("utf-8", "", f["filename"]))
+            msg.attach(part)
+
+        server = None
+        try:
+            server, sender = _open_smtp_connection(timeout=18)
+            server.sendmail(sender, [DOC_AUDIT_RECEIVER], msg.as_string())
+        except Exception as exc:
+            with _DOC_CHECK_LOCK:
+                if now in _DOC_CHECK_SEND_UID_HOURLY.get(uid, []):
+                    _DOC_CHECK_SEND_UID_HOURLY[uid].remove(now)
+                if now in _DOC_CHECK_SEND_GLOBAL_DAILY.get(today_vn, []):
+                    _DOC_CHECK_SEND_GLOBAL_DAILY[today_vn].remove(now)
+            print(f"[DOC_CHECK_SEND] Loi gui email ({type(exc).__name__})", flush=True)
+            self._send_json(503, {"ok": False, "error": "Không thể gửi thư lúc này, vui lòng thử lại sau."})
+            return
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+
+        self._send_json(200, {
+            "ok": True,
+            "fileNames": [f["filename"] for f in decoded_files],
+            "attachedSessionResults": bool(matched_rule_result is not None or matched_turns),
+        })
 
     def _send_json(self, status_code: int, data: dict):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
