@@ -799,7 +799,7 @@ class TestDocCheckerApi(unittest.TestCase):
         """PB11: gửi Thúy khi tập tệp phiên nằm trong tập tệp gửi đi -> vẫn kèm kết quả phiên và ghi 'Tệp chưa kiểm'."""
         fake_user = (True, 200, {"uid": "TEST_UID_PB11", "email": "pb11@example.com"}, "")
         inv_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: INV-PB11\nGross Weight: 100 kg\n").decode("ascii")
-        extra_png_b64 = base64.b64encode(_minimal_valid_png()).decode("ascii")
+        extra_png_b64 = base64.b64encode(_make_tiny_png()).decode("ascii")
         sent_messages = []
 
         class _FakeSmtp:
