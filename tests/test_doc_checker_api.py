@@ -854,6 +854,44 @@ class TestDocCheckerApi(unittest.TestCase):
             self.assertIn("Tệp chưa kiểm:", joined)
             self.assertIn("TEST_EXTRA_UNCHECKED.png", joined)
 
+    def test_pb13_early_reject_big_body_returns_json_without_abort(self):
+        """PB13: từ chối sớm /analyze với thân ~3.2 MB (khi hết lượt) vẫn trả đủ JSON 429 không gây ConnectionAbortedError."""
+        import http.client
+
+        txt_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: INV-PB13\n").decode("ascii")
+        for idx in (1, 2):
+            st, res = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": f"TEST_PB13_{idx}.txt", "contentBase64": txt_b64}]},
+            )
+            self.assertEqual(st, 200)
+            self._wait_job_done(res["jobId"])
+
+        big_raw = b"TEST_PB13_FILLER_LINE_\n" * 100000  # ~2.3 MB raw -> ~3.07 MB base64
+        big_body = json.dumps(
+            {"files": [{"name": "TEST_PB13_BIG.txt", "contentBase64": base64.b64encode(big_raw).decode("ascii")}]}
+        ).encode("utf-8")
+        self.assertGreater(len(big_body), 2 * 1024 * 1024)
+        self.assertLess(len(big_body), srv.MAX_DOC_CHECK_BODY_BYTES)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.putrequest("POST", "/api/doc-check/analyze")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(big_body)))
+            conn.putheader("Origin", "http://localhost:8099")
+            conn.endheaders()
+            conn.send(big_body)
+            resp = conn.getresponse()
+            raw_resp = resp.read()
+            payload = json.loads(raw_resp.decode("utf-8"))
+        finally:
+            conn.close()
+
+        self.assertEqual(resp.status, 429)
+        self.assertEqual(payload.get("error_code"), "doccheck_login_required")
+
 
 if __name__ == "__main__":
     unittest.main()

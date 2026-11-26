@@ -4336,8 +4336,8 @@
               onProgress(pct);
             }
           };
-          xhr.onerror = () => reject(new Error("Lỗi kết nối tới máy chủ kiểm tra chứng từ."));
-          xhr.ontimeout = () => reject(new Error("Hết thời gian kết nối tải tệp lên máy chủ."));
+          xhr.onerror = () => reject(Object.assign(new Error("Lỗi kết nối tới máy chủ kiểm tra chứng từ."), { code: "network_error" }));
+          xhr.ontimeout = () => reject(Object.assign(new Error("Hết thời gian kết nối tải tệp lên máy chủ."), { code: "network_error" }));
           xhr.timeout = 120000;
           xhr.onload = () => {
             let parsed = {};
@@ -5248,9 +5248,31 @@
       } catch (err) {
         setDocCheckProgress(false, 0, "");
         docCheckState.isSubmitting = false;
-        const msg = err && err.code === "api_unavailable"
-          ? "Chưa kết nối tới máy chủ API kiểm tra chứng từ."
-          : (err && err.message ? err.message : "Đã xảy ra lỗi khi gửi tệp.");
+        if (err && err.code === "api_unavailable") {
+          appendDocCheckBubble("ai", `<p class="ai-chat-p">Chưa kết nối tới máy chủ API kiểm tra chứng từ.</p>`);
+          return;
+        }
+        if (!err || err.code === "network_error" || (typeof TypeError !== "undefined" && err instanceof TypeError)) {
+          const qData = await fetchDocCheckQuota();
+          if (qData && typeof qData.remaining === "number" && qData.remaining <= 0) {
+            if (!isDocCheckLoggedIn()) {
+              const gLimit = typeof qData.limit === "number" ? qData.limit : 2;
+              setGuestDocCheckUsedCountMonotonic(gLimit);
+              appendDocCheckLoginPromptBubble(
+                `Bạn đã dùng hết ${gLimit} lượt miễn phí hôm nay (tệp vẫn được giữ nguyên trong bộ nhớ trang). Đăng nhập Google để nhận 10 lượt AI mỗi ngày.`
+              );
+            } else {
+              appendDocCheckBubble(
+                "ai",
+                `<p class="ai-chat-p">Bạn đã dùng hết lượt kiểm tra hôm nay. Vui lòng quay lại vào ngày mai hoặc gửi bộ chứng từ cho Thúy.</p>`
+              );
+            }
+          } else {
+            appendDocCheckBubble("ai", `<p class="ai-chat-p">Hệ thống đang bận hoặc mất kết nối, vui lòng thử lại sau ít phút.</p>`);
+          }
+          return;
+        }
+        const msg = err && err.message ? err.message : "Đã xảy ra lỗi khi gửi tệp.";
         appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(msg)}</p>`);
       }
     };

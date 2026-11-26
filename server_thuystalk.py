@@ -1575,20 +1575,24 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("JSON body phải là một object.")
         return payload
 
-    def _drain_small_post_body(self, max_drain_bytes: int = 65536):
-        """Đọc bỏ body nhỏ khi từ chối sớm để tránh TCP RST (WinError 10053) trên Windows."""
+    def _drain_post_body(self, max_drain_bytes: int = 65536, total_timeout_sec: float = 15.0):
+        """Đọc bỏ thân request tới ngưỡng cho phép (có tổng hạn giờ) trước khi đóng socket để tránh TCP RST."""
         try:
             content_length = int(self.headers.get("Content-Length", "0") or "0")
         except ValueError:
             return
         if 0 < content_length <= max_drain_bytes:
             prev_timeout = None
+            deadline = time.monotonic() + max(0.5, float(total_timeout_sec))
             try:
                 prev_timeout = self.connection.gettimeout()
-                self.connection.settimeout(0.5)
                 remaining = content_length
                 while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 8192))
+                    left_sec = deadline - time.monotonic()
+                    if left_sec <= 0:
+                        break
+                    self.connection.settimeout(min(1.0, max(0.05, left_sec)))
+                    chunk = self.rfile.read(min(remaining, 65536))
                     if not chunk:
                         break
                     remaining -= len(chunk)
@@ -1600,9 +1604,17 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                 except OSError:
                     pass
 
-    def _reject_early_post(self, status_code: int, payload: dict, *, drain_body: bool = True):
+    def _reject_early_post(
+        self,
+        status_code: int,
+        payload: dict,
+        *,
+        drain_body: bool = True,
+        max_drain_bytes: int = 65536,
+        total_timeout_sec: float = 15.0,
+    ):
         if drain_body:
-            self._drain_small_post_body()
+            self._drain_post_body(max_drain_bytes=max_drain_bytes, total_timeout_sec=total_timeout_sec)
         self.close_connection = True
         self._send_json(status_code, payload)
 
@@ -1691,17 +1703,24 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._reject_early_post(404, {"ok": False, "error": "Endpoint Not Found"})
             return
 
+        if parsed.path == "/api/doc-check/end":
+            max_body = DOC_CHECK_END_MAX_BODY_BYTES
+        elif parsed.path in ("/api/doc-check/analyze", "/api/doc-check/send"):
+            max_body = MAX_DOC_CHECK_BODY_BYTES
+        else:
+            max_body = MAX_POST_BODY_BYTES
+
         if not self._is_origin_allowed():
-            self._reject_early_post(403, {"ok": False, "error": "Origin không được phép."})
+            self._reject_early_post(403, {"ok": False, "error": "Origin không được phép."}, max_drain_bytes=max_body)
             return
 
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if parsed.path == "/api/doc-check/end":
             if content_type not in ("application/json", "text/plain"):
-                self._reject_early_post(415, {"ok": False, "error": "Chỉ chấp nhận JSON hoặc text/plain."})
+                self._reject_early_post(415, {"ok": False, "error": "Chỉ chấp nhận JSON hoặc text/plain."}, max_drain_bytes=max_body)
                 return
         elif content_type != "application/json":
-            self._reject_early_post(415, {"ok": False, "error": "Chỉ chấp nhận Content-Type: application/json."})
+            self._reject_early_post(415, {"ok": False, "error": "Chỉ chấp nhận Content-Type: application/json."}, max_drain_bytes=max_body)
             return
 
         try:
@@ -1710,12 +1729,6 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._reject_early_post(400, {"ok": False, "error": "Header Content-Length không hợp lệ."}, drain_body=False)
             return
 
-        if parsed.path == "/api/doc-check/end":
-            max_body = DOC_CHECK_END_MAX_BODY_BYTES
-        elif parsed.path in ("/api/doc-check/analyze", "/api/doc-check/send"):
-            max_body = MAX_DOC_CHECK_BODY_BYTES
-        else:
-            max_body = MAX_POST_BODY_BYTES
         if content_length < 0 or content_length > max_body:
             limit_label = "4 KB" if max_body == DOC_CHECK_END_MAX_BODY_BYTES else f"{max_body // (1024 * 1024)} MB"
             self._reject_early_post(413, {"ok": False, "error": f"Dữ liệu gửi lên vượt quá giới hạn {limit_label}."}, drain_body=False)
@@ -1727,18 +1740,18 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path in ("/api/parse-excel", "/api/send-bulk-email"):
             auth_ok, status_code, auth_msg = self._verify_admin_token()
             if not auth_ok:
-                self._reject_early_post(status_code, {"ok": False, "error": auth_msg})
+                self._reject_early_post(status_code, {"ok": False, "error": auth_msg}, max_drain_bytes=max_body)
                 return
         elif parsed.path in ("/api/device/send-code", "/api/device/verify", "/api/doc-check/send"):
             auth_ok, status_code, auth_res = self._verify_learner_token()
             if not auth_ok:
-                self._reject_early_post(status_code, {"ok": False, "error": auth_res})
+                self._reject_early_post(status_code, {"ok": False, "error": auth_res}, max_drain_bytes=max_body)
                 return
             learner_identity = auth_res
         elif parsed.path == "/api/doc-check/analyze":
             ok_pre, err_st, err_payload, doc_preflight, worker_slot_acquired = self._preflight_doc_check_analyze(content_length)
             if not ok_pre:
-                self._reject_early_post(err_st, err_payload)
+                self._reject_early_post(err_st, err_payload, max_drain_bytes=max_body)
                 return
 
         try:
