@@ -304,6 +304,44 @@ class TestDocCheckerRules(unittest.TestCase):
         self.assertIn("TS998877", cmap["container_seal"]["giaTriTheoChungTu"]["TEST_INVOICE_SEAL.docx"])
         self.assertIn("TS998878", cmap["container_seal"]["giaTriTheoChungTu"]["TEST_PL_SEAL.xlsx"])
 
+    def test_no_internal_s36_code_in_customer_outputs(self):
+        """PB7: Bộ quy tắc mặc định, kho_e/quy_tac.xlsx và kết quả bảng máy không chứa mã nội bộ '/s36'."""
+        for key, rule in rules.DEFAULT_FIELD_RULES.items():
+            for field, val in rule.items():
+                if isinstance(val, str):
+                    self.assertNotIn("/s36", val.lower(), f"DEFAULT_FIELD_RULES[{key}][{field}] leaked /s36")
+        for m_rule in rules.DEFAULT_MANDATORY_DOCS:
+            for field, val in m_rule.items():
+                if isinstance(val, str):
+                    self.assertNotIn("/s36", val.lower(), f"DEFAULT_MANDATORY_DOCS[{field}] leaked /s36")
+
+        kho_e_xlsx = ROOT / "kho_e" / "quy_tac.xlsx"
+        if kho_e_xlsx.exists():
+            import openpyxl
+            wb = openpyxl.load_workbook(kho_e_xlsx, read_only=True, data_only=True)
+            try:
+                for sname in wb.sheetnames:
+                    for row in wb[sname].iter_rows(values_only=True):
+                        for cell in row:
+                            if cell is not None:
+                                self.assertNotIn("/s36", str(cell).lower(), f"kho_e/quy_tac.xlsx ({sname}) contains /s36")
+            finally:
+                wb.close()
+
+        res = rules.evaluate_session_rules(
+            [
+                {
+                    "filename": "TEST_INV.txt",
+                    "status": "đọc được",
+                    "reason": "",
+                    "text": "COMMERCIAL INVOICE\nInvoice No: INV-01\nGross Weight: 100 kg\n",
+                    "tables": [],
+                }
+            ],
+            mode="machine",
+        )
+        self.assertNotIn("/s36", str(res).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

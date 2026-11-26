@@ -41,7 +41,7 @@ Thư mục `kho_e/` nằm trên máy chủ của ThuysTalk (không tải lên gi
 - `dung_sai`: số dung sai cho các trường số (mặc định `gross_weight` là `5.0` kg; các số khác `0.01`).
 - `muc_do`: `cao`, `trung bình`, hoặc `thấp`.
 - `goi_y_khi_lech`, `goi_y_khi_can_xem`, `goi_y_khi_thieu`: câu gợi ý sửa gửi tới khách.
-- `can_cu`: căn cứ pháp lý / tiêu chuẩn nghiệp vụ (`/s36`).
+- `can_cu`: căn cứ pháp lý / tiêu chuẩn nghiệp vụ (hiển thị cho khách xem, không ghi mã nội bộ).
 - `kich_hoat`: `1` (bật) hoặc `0` (tắt).
 
 ## 2. Tự động cập nhật (hot-reload)

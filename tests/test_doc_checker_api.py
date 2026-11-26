@@ -412,6 +412,15 @@ class TestDocCheckerApi(unittest.TestCase):
             self.assertNotIn("Bcc: evil@attacker.com\r\n", raw_eml)
             self.assertIn("Reply-To: test.sender@example.com", raw_eml)
             self.assertIn("Content-Type: application/pdf", raw_eml)
+            # PB7: nội dung thư và các part văn bản không chứa mã nội bộ /s36
+            import email
+            parsed_msg = email.message_from_string(raw_eml)
+            for part in parsed_msg.walk():
+                ctype = part.get_content_type()
+                if ctype in ("text/plain", "text/html"):
+                    payload_bytes = part.get_payload(decode=True) or b""
+                    decoded_text = payload_bytes.decode(part.get_content_charset() or "utf-8", errors="replace")
+                    self.assertNotIn("/s36", decoded_text.lower())
 
             # 5. Đổi tệp -> không khớp phiên, vẫn gửi kèm ghi chú
             other_b64 = base64.b64encode(b"%PDF-1.4\nOTHER\n").decode("ascii")

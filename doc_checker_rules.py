@@ -61,7 +61,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Số hóa đơn phải trùng khớp 100% giữa Invoice, Packing List và C/O. Đề nghị bên bán phát hành bản sửa đồng bộ.",
         "goi_y_khi_can_xem": "Kiểm tra lại ký tự/dấu gạch nối của số hóa đơn giữa các chứng từ.",
         "goi_y_khi_thieu": "Bổ sung số hóa đơn trên chứng từ còn thiếu để thông quan và đối chiếu C/O.",
-        "can_cu": "Tiêu chí #1 (/s36) · Thông tư 38/2015/TT-BTC",
+        "can_cu": "Tiêu chí #1 · Thông tư 38/2015/TT-BTC",
         "kich_hoat": True,
     },
     "invoice_date": {
@@ -72,7 +72,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Ngày phát hành hóa đơn bị lệch giữa các chứng từ; kiểm tra lại trước khi mở tờ khai và làm C/O.",
         "goi_y_khi_can_xem": "Định dạng ngày khác nhau hoặc khó đối chiếu tự động, cần xem lại bản gốc.",
         "goi_y_khi_thieu": "Kiểm tra ngày hóa đơn trên Invoice và ô số 10 của C/O.",
-        "can_cu": "Tiêu chí #2 (/s36)",
+        "can_cu": "Tiêu chí #2",
         "kich_hoat": True,
     },
     "seller": {
@@ -83,7 +83,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Tên người bán / Shipper khác nhau giữa các chứng từ; nếu có bán hàng ba bên cần kiểm tra điều khoản third-party trên C/O và hợp đồng.",
         "goi_y_khi_can_xem": "Tên người bán gần khớp nhưng khác một số từ/viết tắt, cần rà soát lại chính xác theo giấy phép kinh doanh.",
         "goi_y_khi_thieu": "Thiếu thông tin người bán/Shipper trên ít nhất 1 chứng từ chính.",
-        "can_cu": "Tiêu chí #3 (/s36)",
+        "can_cu": "Tiêu chí #3",
         "kich_hoat": True,
     },
     "buyer": {
@@ -94,7 +94,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Tên Consignee / Người mua bị lệch; nếu trên B/L ghi To Order cần kiểm tra ký hậu hoặc thông tin Notify Party.",
         "goi_y_khi_can_xem": "Tên người mua gần khớp hoặc thiếu một phần tên/chi nhánh, cần kiểm lại trên B/L và Invoice.",
         "goi_y_khi_thieu": "Thiếu thông tin người mua / Consignee trên chứng từ.",
-        "can_cu": "Tiêu chí #4 (/s36)",
+        "can_cu": "Tiêu chí #4",
         "kich_hoat": True,
     },
     "pol": {
@@ -105,7 +105,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Cảng xếp hàng (POL) không khớp giữa Hợp đồng/Invoice/B/L/C/O; dễ bị bác C/O ưu đãi hoặc vướng kiểm tra xuất xứ.",
         "goi_y_khi_can_xem": "Tên cảng xếp gần khớp (ví dụ kèm hoặc thiếu tên nước/cảng phụ), cần rà soát lại.",
         "goi_y_khi_thieu": "Thiếu thông tin cảng xếp (Port of Loading).",
-        "can_cu": "Tiêu chí #5 (/s36)",
+        "can_cu": "Tiêu chí #5",
         "kich_hoat": True,
     },
     "pod": {
@@ -116,7 +116,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Cảng dỡ hàng (POD) bị lệch giữa các chứng từ; kiểm tra lại địa điểm dỡ hàng thực tế trên B/L.",
         "goi_y_khi_can_xem": "Tên cảng dỡ gần khớp (ví dụ kèm mã cảng hoặc tên bến cảng), cần kiểm tra lại.",
         "goi_y_khi_thieu": "Thiếu thông tin cảng dỡ (Port of Discharge).",
-        "can_cu": "Tiêu chí #6 (/s36)",
+        "can_cu": "Tiêu chí #6",
         "kich_hoat": True,
     },
     "total_packages": {
@@ -127,7 +127,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Tổng số kiện lệch giữa Invoice, Packing List và B/L sẽ bị hải quan yêu cầu giải trình hoặc kiểm hóa.",
         "goi_y_khi_can_xem": "Đơn vị đóng gói khác nhau (carton/pallet/package), cần quy đổi lại rõ ràng.",
         "goi_y_khi_thieu": "Thiếu tổng số kiện trên một số chứng từ vận tải/đóng gói.",
-        "can_cu": "Tiêu chí #7 (/s36)",
+        "can_cu": "Tiêu chí #7",
         "kich_hoat": True,
     },
     "gross_weight": {
@@ -138,7 +138,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Trọng lượng cả bì (GW) lệch quá 5 kg giữa Packing List, B/L, Invoice hoặc C/O; cần sửa lại cho đồng nhất.",
         "goi_y_khi_can_xem": "Cần kiểm tra lại đơn vị KG/MT của trọng lượng cả bì.",
         "goi_y_khi_thieu": "Thiếu trọng lượng cả bì (Gross Weight).",
-        "can_cu": "Tiêu chí #8 (/s36) · Dung sai GW <= 5 kg",
+        "can_cu": "Tiêu chí #8 · Dung sai GW <= 5 kg",
         "kich_hoat": True,
     },
     "net_weight": {
@@ -149,7 +149,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Trọng lượng tịnh (NW) không khớp giữa Invoice, Packing List và B/L/C/O; dễ dẫn tới nghi vấn thiếu/thừa hàng.",
         "goi_y_khi_can_xem": "Kiểm tra lại đơn vị quy đổi KG/MT cho trọng lượng tịnh.",
         "goi_y_khi_thieu": "Thiếu trọng lượng tịnh (Net Weight).",
-        "can_cu": "Tiêu chí #9 (/s36)",
+        "can_cu": "Tiêu chí #9",
         "kich_hoat": True,
     },
     "cbm": {
@@ -160,7 +160,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Số khối (CBM) lệch giữa Packing List và B/L có thể phát sinh điều chỉnh phí CFS/LCL hoặc giữ hàng tại kho.",
         "goi_y_khi_can_xem": "Kiểm tra làm tròn số khối (CBM).",
         "goi_y_khi_thieu": "Chưa ghi đủ số khối (CBM) để đối chiếu giữa PL và B/L.",
-        "can_cu": "Tiêu chí #9 (/s36)",
+        "can_cu": "Tiêu chí #9",
         "kich_hoat": True,
     },
     "container_seal": {
@@ -171,7 +171,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Số container hoặc số seal không trùng khớp 100% giữa Packing List và B/L; rủi ro rất cao không thể thanh lý cảng / kiểm hóa.",
         "goi_y_khi_can_xem": "Cần kiểm tra lại đầy đủ cặp số Container và số Seal (nếu có nhiều cont).",
         "goi_y_khi_thieu": "Chưa đủ số container / số seal trên PL và B/L (nếu đi hàng LCL có thể bỏ qua số seal riêng).",
-        "can_cu": "Tiêu chí #10 (/s36)",
+        "can_cu": "Tiêu chí #10",
         "kich_hoat": True,
     },
     "goods_hs": {
@@ -182,7 +182,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Mã HS ở các chứng từ khác nhau ngay từ 4–6 số đầu hoặc tên hàng mâu thuẫn; rủi ro sai thuế suất và bị bác C/O.",
         "goi_y_khi_can_xem": "Mã HS trùng 4–6 số đầu nhưng lệch các số sau (đến 8 số) hoặc độ dài HS khác nhau, cần rà soát áp đúng mã HS 8 số.",
         "goi_y_khi_thieu": "Chưa trích xuất được mã HS trên các chứng từ để đối chiếu chéo.",
-        "can_cu": "Tiêu chí #11 (/s36) · Biểu thuế XNK",
+        "can_cu": "Tiêu chí #11 · Biểu thuế XNK",
         "kich_hoat": True,
     },
     "total_value_incoterms": {
@@ -193,7 +193,7 @@ DEFAULT_FIELD_RULES: dict[str, dict[str, Any]] = {
         "goi_y_khi_lech": "Tổng trị giá, đồng tiền thanh toán hoặc điều kiện Incoterms bị lệch giữa Hợp đồng và Invoice (dễ bị bác hồ sơ ngân hàng / trị giá hải quan).",
         "goi_y_khi_can_xem": "Kiểm tra lại địa điểm kèm Incoterms hoặc phí cộng/trừ trên hóa đơn.",
         "goi_y_khi_thieu": "Thiếu tổng trị giá, đồng tiền hoặc điều kiện Incoterms trên Hợp đồng/Invoice.",
-        "can_cu": "Tiêu chí #12 (/s36) · Incoterms 2020",
+        "can_cu": "Tiêu chí #12 · Incoterms 2020",
         "kich_hoat": True,
     },
     "contract_no": {
