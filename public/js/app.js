@@ -4478,7 +4478,7 @@
         <div class="ai-popup-msgs" id="docCheckPopupMessages" style="display:none;">
           <div class="chat-bubble chat-bubble-ai" id="docCheckWelcomeBubble">
             <div class="chat-msg-text">
-              <p class="ai-chat-p">Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) rồi bấm <strong>Gửi</strong> để kiểm tra đối chiếu 12 tiêu chí.</p>
+              <p class="ai-chat-p" id="docCheckWelcomeText">Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) rồi bấm <strong>Kiểm tra</strong> để kiểm tra đối chiếu 12 tiêu chí.</p>
             </div>
           </div>
         </div>
@@ -4812,9 +4812,13 @@
       if (docCheckSendPanel) docCheckSendPanel.style.display = "none";
       setDocCheckProgress(false, 0, "");
       if (docCheckMsgsEl) {
+        const isEn = state.lang === "en";
+        const welcomeHtml = isEn
+          ? "New document set started. Select or drop up to 8 files (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · max 8 MB/file, 14 MB total) then click <strong>Check</strong>."
+          : "Đã mở bộ chứng từ mới. Chọn hoặc kéo thả tối đa 8 tệp (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) rồi bấm <strong>Kiểm tra</strong>.";
         docCheckMsgsEl.innerHTML =
-          `<div class="chat-bubble chat-bubble-ai">` +
-          `<div class="chat-msg-text"><p class="ai-chat-p">Đã mở bộ chứng từ mới. Chọn hoặc kéo thả tối đa 8 tệp (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) để kiểm tra.</p></div>` +
+          `<div class="chat-bubble chat-bubble-ai" id="docCheckWelcomeBubble">` +
+          `<div class="chat-msg-text"><p class="ai-chat-p" id="docCheckWelcomeText">${welcomeHtml}</p></div>` +
           `</div>`;
       }
       renderDocCheckChips();
@@ -5293,6 +5297,12 @@
       );
       if (popupSendBtn) {
         popupSendBtn.textContent = isDocE ? (isEn ? "Check" : "Kiểm tra") : (isEn ? "Send" : "Gửi");
+      }
+      const docWelcomeEl = document.getElementById("docCheckWelcomeText");
+      if (docWelcomeEl) {
+        docWelcomeEl.innerHTML = isEn
+          ? "Select or drop up to 8 document files (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · max 8 MB/file, 14 MB total) then click <strong>Check</strong> to cross-check 12 criteria."
+          : "Chọn hoặc kéo thả tối đa 8 tệp chứng từ (PDF, DOCX, XLSX, CSV, TXT, MD, JPG, PNG, WEBP · mỗi tệp ≤ 8 MB, tổng ≤ 14 MB) rồi bấm <strong>Kiểm tra</strong> để kiểm tra đối chiếu 12 tiêu chí.";
       }
       const discEl = document.getElementById("aiPopupDisclaimer");
       if (discEl) {
