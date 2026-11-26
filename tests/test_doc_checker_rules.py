@@ -315,9 +315,8 @@ class TestDocCheckerRules(unittest.TestCase):
                 if isinstance(val, str):
                     self.assertNotIn("/s36", val.lower(), f"DEFAULT_MANDATORY_DOCS[{field}] leaked /s36")
 
-        kho_e_xlsx = ROOT / "kho_e" / "quy_tac.xlsx"
+        kho_e_xlsx = ROOT_DIR / "kho_e" / "quy_tac.xlsx"
         if kho_e_xlsx.exists():
-            import openpyxl
             wb = openpyxl.load_workbook(kho_e_xlsx, read_only=True, data_only=True)
             try:
                 for sname in wb.sheetnames:
