@@ -139,7 +139,9 @@ class TestDocCheckerApi(unittest.TestCase):
                 "query": "TEST isolation Kho A fallback",
             })
             self.assertEqual(st_nq, 200)
-            time.sleep(0.05)
+            deadline = time.monotonic() + 3.0
+            while not called_nb and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(called_nb, [next(iter(srv.ALLOWED_NOTEBOOK_IDS))])
 
         # Disallowed origin -> 403
