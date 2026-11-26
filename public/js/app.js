@@ -4672,7 +4672,7 @@
           loggedIn &&
           docCheckState.lastMode === "ai" &&
           !docCheckState.uploadedWithAi &&
-          (docCheckState.ramFiles.length > 0 || docCheckState.queuedFiles.length > 0);
+          docCheckState.ramFiles.length > 0;
         docCheckAiReadyBanner.style.display = canAnalyzeWithAi ? "flex" : "none";
       }
       if (docCheckOpenSendBtn) {
