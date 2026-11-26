@@ -612,11 +612,13 @@ def postprocess_doc_check_answer(
     source_name_map: dict[str, str],
     kb_title_map: dict[str, str],
     base_postprocessor: Callable[[str], str] | None = None,
+    source_alias_map: dict[str, str] | None = None,
 ) -> str:
     """
-    Hậu xử lý R4-09:
+    Hậu xử lý R4-09 & PB14:
     - Bỏ dấu ngoặc LaTeX `\\(` `\\)`.
     - Đổi chú thích `[n]` hoặc `[1, 2]` thành tên tệp gốc (hoặc `[KB: ...]`) theo references/citations.
+    - Đổi mọi tên nguồn trung tính nội bộ `C04_...` của phiên trong nội dung trả lời thành tên tệp gốc.
     - Chạy hậu xử lý chung (ẩn NotebookLM, bỏ câu mời tìm web).
     """
     text = str(answer_text or "").strip()
@@ -663,6 +665,25 @@ def postprocess_doc_check_answer(
             return "[" + ", ".join(labels) + "]"
 
         text = re.sub(r"\[(\d+(?:[–\-, \s]+\d+)*)\]", _repl_cite, text)
+
+    if source_alias_map:
+        for neutral_name, orig_name in sorted(source_alias_map.items(), key=lambda kv: len(kv[0]), reverse=True):
+            clean_neutral = str(neutral_name or "").strip()
+            clean_orig = str(orig_name or "").strip()
+            if not clean_neutral or not clean_orig:
+                continue
+            text = re.sub(
+                r"(?<![A-Za-z0-9_])" + re.escape(clean_neutral) + r"(?![A-Za-z0-9_])",
+                lambda _m, rep=clean_orig: rep,
+                text,
+            )
+            stem = clean_neutral.rsplit(".", 1)[0] if "." in clean_neutral else ""
+            if stem and stem != clean_neutral:
+                text = re.sub(
+                    r"(?<![A-Za-z0-9_])" + re.escape(stem) + r"(?![A-Za-z0-9_.])",
+                    lambda _m, rep=clean_orig: rep,
+                    text,
+                )
 
     if callable(base_postprocessor):
         text = base_postprocessor(text)
@@ -1076,6 +1097,7 @@ def _execute_doc_check_ai_stage_core(
     on_quota_error: Callable[[float], float] | None,
 ) -> dict[str, Any]:
     newly_uploaded_ids: list[str] = []
+    newly_uploaded_aliases: list[str] = []
     temp_dir: Path | None = None
     conv_id: str = ""
 
@@ -1093,6 +1115,10 @@ def _execute_doc_check_ai_stage_core(
                     sess["source_ids"] = [s for s in sess["source_ids"] if s not in newly_uploaded_ids]
                     for sid in newly_uploaded_ids:
                         sess["source_names"].pop(sid, None)
+                    alias_map = sess.get("source_aliases")
+                    if isinstance(alias_map, dict):
+                        for al in newly_uploaded_aliases:
+                            alias_map.pop(al, None)
                 rebuild_active_fn()
         refund_fn()
 
@@ -1170,6 +1196,7 @@ def _execute_doc_check_ai_stage_core(
                         raise RuntimeError(f"Upload failed rc={rc}")
                     sid = _extract_upload_source_id(out_str)
                     newly_uploaded_ids.append(sid)
+                    newly_uploaded_aliases.append(neutral_name)
                     session_closed = False
                     with lock:
                         in_flight_set.add(sid)
@@ -1177,6 +1204,7 @@ def _execute_doc_check_ai_stage_core(
                         if sess is not None:
                             sess["source_ids"].append(sid)
                             sess["source_names"][sid] = orig_name
+                            sess.setdefault("source_aliases", {})[neutral_name] = orig_name
                         else:
                             session_closed = True
                         rebuild_active_fn()
@@ -1204,6 +1232,13 @@ def _execute_doc_check_ai_stage_core(
                 session_turns = list(sess.get("turns") or [])
                 session_source_ids = list(sess.get("source_ids") or []) if not is_machine_kb else []
                 source_name_map = dict(sess.get("source_names") or {}) if not is_machine_kb else {}
+                source_alias_map = dict(sess.get("source_aliases") or {}) if not is_machine_kb else {}
+                if not is_machine_kb and all_sources and source_name_map:
+                    for src_item in all_sources:
+                        sid_item = str(src_item.get("id") or "")
+                        title_item = str(src_item.get("title") or "").strip()
+                        if sid_item in source_name_map and title_item.startswith("C04_") and title_item not in source_alias_map:
+                            source_alias_map[title_item] = source_name_map[sid_item]
             job = jobs_map.get(job_id)
             if job and not session_closed_before_query:
                 job["status"] = "ai_running"
@@ -1268,6 +1303,7 @@ def _execute_doc_check_ai_stage_core(
             source_name_map=source_name_map,
             kb_title_map=kb_titles,
             base_postprocessor=base_postprocessor,
+            source_alias_map=source_alias_map if not is_machine_kb else None,
         )
         if not final_answer:
             raise RuntimeError("Empty answer after postprocess")

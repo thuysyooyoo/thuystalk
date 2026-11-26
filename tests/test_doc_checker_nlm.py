@@ -536,6 +536,69 @@ class TestDocCheckerNlm(unittest.TestCase):
                 idx_data = nlm_mod._read_source_index_locked(idx_file) if idx_file.exists() else []
                 self.assertFalse(any(it.get("source_id") == UP_UUID_1 for it in idx_data))
 
+    def test_pb14_replaces_internal_c04_neutral_names_with_original_filenames(self):
+        """PB14: mọi tên C04_... của phiên xuất hiện trong phần lời giải của AI đều phải đổi về tên tệp gốc."""
+        neutral = "C04_20261126-1109_6ZWHFS_1.jpg"
+        neutral_stem = "C04_20261126-1109_6ZWHFS_1"
+        raw = f"Đối chiếu thấy tệp `{neutral}` (và bản {neutral_stem}) ghi GW 180 kg [1]."
+        out = nlm_mod.postprocess_doc_check_answer(
+            raw,
+            {"references": [{"citation_number": 1, "source_id": UP_UUID_1}]},
+            source_name_map={UP_UUID_1: "TEST_HOA_DON_ANH_KHO.jpg"},
+            kb_title_map={},
+            base_postprocessor=lambda t: t,
+            source_alias_map={neutral: "TEST_HOA_DON_ANH_KHO.jpg"},
+        )
+        self.assertNotIn("C04_", out)
+        self.assertEqual(out.count("TEST_HOA_DON_ANH_KHO.jpg"), 3)
+
+        # Kiểm qua execute_doc_check_ai_stage khi AI nhắc thẳng title --title C04_... đã gửi lên
+        with tempfile.TemporaryDirectory(prefix="c04_pb14_") as tmp:
+            rt = Path(tmp)
+            lock = threading.Lock()
+            sessions = {"S_PB14": {"session_id": "S_PB14", "source_ids": [], "source_names": {}, "source_aliases": {}, "turns": [], "last_used_at": time.time()}}
+            jobs = {"J_PB14": {"job_id": "J_PB14", "status": "rules_done", "uploadDone": 0, "uploadTotal": 0}}
+            captured_title = {"val": ""}
+
+            def _mock_nlm(args, timeout=30.0):
+                if args[:2] == ["nlm", "usage"]:
+                    return 0, json.dumps({"windows": [{"window": "rolling", "percent_remaining": 90.0}, {"window": "weekly", "percent_remaining": 90.0}]}), ""
+                if args[:3] == ["nlm", "source", "list"]:
+                    return 0, json.dumps([{"id": KB_UUID_1, "title": "KB_Doc.md"}]), ""
+                if args[:3] == ["nlm", "source", "add"]:
+                    captured_title["val"] = args[args.index("--title") + 1]
+                    return 0, json.dumps({"id": UP_UUID_1}), ""
+                if args[:3] == ["nlm", "query", "notebook"]:
+                    ans = f"Chi tiết tại `{captured_title['val']}` có sai số [1]."
+                    return 0, json.dumps({"answer": ans, "conversation_id": "CONV_14", "sources_used": [KB_UUID_1, UP_UUID_1], "citations": {"1": UP_UUID_1}, "references": [{"citation_number": 1, "source_id": UP_UUID_1}]}), ""
+                return 0, "{}", ""
+
+            res = nlm_mod.execute_doc_check_ai_stage(
+                job_id="J_PB14",
+                session_id="S_PB14",
+                mode="ai",
+                notes="Kiểm tra hóa đơn",
+                upload_items=[("TEST_HOA_DON_ANH_KHO.jpg", ".jpg", b"\xff\xd8\xff\xe0")],
+                rule_result=None,
+                identity={"uid": "U14", "email": "u14@example.com"},
+                lock=lock,
+                jobs_map=jobs,
+                sessions_map=sessions,
+                in_flight_set=set(),
+                rebuild_active_fn=lambda: None,
+                refund_fn=lambda: None,
+                base_postprocessor=lambda t: t,
+                notebook_id=NB_UUID,
+                runtime_dir=rt,
+                nlm_runner=_mock_nlm,
+                chat_deleter=lambda nb, cid: True,
+            )
+            self.assertEqual(res["aiStatus"], "done")
+            self.assertTrue(captured_title["val"].startswith("C04_"))
+            self.assertNotIn("C04_", res["analysis"])
+            self.assertIn("`TEST_HOA_DON_ANH_KHO.jpg`", res["analysis"])
+            self.assertIn("[TEST_HOA_DON_ANH_KHO.jpg]", res["analysis"])
+
 
 if __name__ == "__main__":
     unittest.main()
