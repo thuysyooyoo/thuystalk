@@ -795,6 +795,63 @@ class TestDocCheckerApi(unittest.TestCase):
             self.assertEqual(deleted_batches, [[src_b]])
             self.assertTrue(lock_held_during_nlm and all(not held for held in lock_held_during_nlm))
 
+    def test_pb11_send_subset_match_notes_unchecked_files(self):
+        """PB11: gửi Thúy khi tập tệp phiên nằm trong tập tệp gửi đi -> vẫn kèm kết quả phiên và ghi 'Tệp chưa kiểm'."""
+        fake_user = (True, 200, {"uid": "TEST_UID_PB11", "email": "pb11@example.com"}, "")
+        inv_b64 = base64.b64encode(b"COMMERCIAL INVOICE\nInvoice No: INV-PB11\nGross Weight: 100 kg\n").decode("ascii")
+        extra_png_b64 = base64.b64encode(_minimal_valid_png()).decode("ascii")
+        sent_messages = []
+
+        class _FakeSmtp:
+            def sendmail(self, sender, rcpts, raw_msg):
+                sent_messages.append(raw_msg)
+
+            def quit(self):
+                pass
+
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 2)), \
+             mock.patch.object(srv, "_get_smtp_config", return_value={"host": "smtp.test", "port": 465, "sender": "thuystalk.official@gmail.com", "app_password": "TEST_APP_PASS"}), \
+             mock.patch.object(srv, "_open_smtp_connection", side_effect=lambda timeout=18: (_FakeSmtp(), "thuystalk.official@gmail.com")):
+            st_a, res_a = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": "TEST_checked.txt", "contentBase64": inv_b64}]},
+                headers={"Authorization": "Bearer TOK_PB11"},
+            )
+            self.assertEqual(st_a, 200)
+            self._wait_job_done(res_a["jobId"])
+
+            st_s, res_s = self._req(
+                "POST",
+                "/api/doc-check/send",
+                {
+                    "name": "TEST Khach PB11",
+                    "phone": "0901234567",
+                    "consent": True,
+                    "consentVersion": 2,
+                    "session": res_a["session"],
+                    "files": [
+                        {"name": "TEST_checked.txt", "contentBase64": inv_b64},
+                        {"name": "TEST_EXTRA_UNCHECKED.png", "contentBase64": extra_png_b64},
+                    ],
+                },
+                headers={"Authorization": "Bearer TOK_PB11"},
+            )
+            self.assertEqual(st_s, 200)
+            self.assertTrue(res_s["attachedSessionResults"])
+            self.assertEqual(len(sent_messages), 1)
+            import email
+            parsed = email.message_from_string(sent_messages[0])
+            html_parts = [
+                (p.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+                for p in parsed.walk()
+                if p.get_content_type() == "text/html"
+            ]
+            joined = "\n".join(html_parts)
+            self.assertIn("Tệp chưa kiểm:", joined)
+            self.assertIn("TEST_EXTRA_UNCHECKED.png", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

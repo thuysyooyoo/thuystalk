@@ -2748,6 +2748,7 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         matched_rule_result = None
         matched_turns = []
+        unchecked_names: list[str] = []
         incoming_hashes = {f["sha256"] for f in decoded_files}
 
         with _DOC_CHECK_LOCK:
@@ -2765,15 +2766,17 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
 
             if sess_in:
                 sess = _DOC_CHECK_SESSIONS.get(sess_in)
+                sess_hashes = set((sess or {}).get("file_hashes") or set())
                 if (
                     sess
                     and sess.get("actor_type") == "user"
                     and sess.get("actor_key") == uid
-                    and sess.get("file_hashes")
-                    and incoming_hashes == set(sess.get("file_hashes") or set())
+                    and sess_hashes
+                    and sess_hashes.issubset(incoming_hashes)
                 ):
                     matched_rule_result = sess.get("latest_rule_result")
                     matched_turns = list(sess.get("turns") or [])[-10:]
+                    unchecked_names = [f["filename"] for f in decoded_files if f["sha256"] not in sess_hashes]
 
         now_vn_str = datetime.datetime.fromtimestamp(now, tz=VN_TZ).strftime("%d/%m/%Y %H:%M:%S")
         safe_name_subj = re.sub(r"[\r\n]+", " ", name)[:60]
@@ -2834,7 +2837,10 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
                     a_esc = html.escape(str(t.get("answer") or "")).replace("\n", "<br>")
                     turn_blocks.append(f"<div style='margin-bottom:10px;'><strong>Lượt #{idx_t} — Hỏi:</strong> {q_esc}<br><strong>AI:</strong> {a_esc}</div>")
                 turns_html = "<h4 style='margin:10px 0 6px;color:#0D4738;'>Nhận xét AI trong phiên:</h4>" + "".join(turn_blocks)
-            analysis_section = rule_summary_html + turns_html
+            unchecked_html = ""
+            if unchecked_names:
+                unchecked_html = f"<p style='margin-top:8px;'><strong>Tệp chưa kiểm:</strong> {html.escape(', '.join(unchecked_names))}</p>"
+            analysis_section = rule_summary_html + turns_html + unchecked_html
         else:
             analysis_section = "<p><em>Chưa kèm kết quả đối chiếu (tệp đã đổi hoặc phiên đã kết thúc).</em></p>"
 
