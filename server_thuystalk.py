@@ -982,11 +982,16 @@ def _prune_doc_check_state_locked(now: float):
             if dk != today_vn:
                 daily_map.pop(dk, None)
 
+    expired_source_ids: list[str] = []
     sess_cutoff = now - DOC_CHECK_SESSION_TTL_SECONDS
     for sid in list(_DOC_CHECK_SESSIONS.keys()):
         if float(_DOC_CHECK_SESSIONS[sid].get("last_used_at", 0)) < sess_cutoff:
-            _DOC_CHECK_SESSIONS.pop(sid, None)
+            expired_sess = _DOC_CHECK_SESSIONS.pop(sid, None)
+            if expired_sess:
+                expired_source_ids.extend(expired_sess.get("source_ids") or [])
     _rebuild_active_session_source_ids_locked()
+    if expired_source_ids:
+        doc_checker_nlm.enqueue_source_deletion(expired_source_ids, runtime_dir=WEB_DIR / "runtime")
 
     job_cutoff = now - DOC_CHECK_JOB_TTL_SECONDS
     for jid in list(_DOC_CHECK_JOBS.keys()):
@@ -1157,6 +1162,7 @@ def _start_doc_check_cleanup_loop():
             return set(_ACTIVE_SESSION_SOURCE_IDS)
 
     def _loop():
+        is_first_pass = True
         while True:
             nb_id = (os.environ.get("THUYSTALK_DOCCHECK_NOTEBOOK_ID") or "").strip()
             if nb_id:
@@ -1164,7 +1170,9 @@ def _start_doc_check_cleanup_loop():
                     nb_id,
                     get_active_ids_fn=_get_active_ids,
                     runtime_dir=WEB_DIR / "runtime",
+                    is_startup=is_first_pass,
                 )
+            is_first_pass = False
             time.sleep(3600)
 
     t = threading.Thread(target=_loop, daemon=True)
@@ -2359,12 +2367,17 @@ class ThuysTalkRequestHandler(http.server.SimpleHTTPRequestHandler):
         self._send_json(200, snapshot)
 
     def handle_doc_check_end(self, payload: dict):
-        """POST /api/doc-check/end: kết thúc phiên trong RAM (nhận cả JSON và text/plain của sendBeacon)."""
+        """POST /api/doc-check/end: kết thúc phiên trong RAM, xóa nguồn C04_ ở luồng nền và trả 200 ngay."""
         sess_id = str(payload.get("session") or "").strip()
+        source_ids_to_delete: list[str] = []
         if sess_id and len(sess_id) <= 128:
             with _DOC_CHECK_LOCK:
-                _DOC_CHECK_SESSIONS.pop(sess_id, None)
+                ended_sess = _DOC_CHECK_SESSIONS.pop(sess_id, None)
+                if ended_sess:
+                    source_ids_to_delete = list(ended_sess.get("source_ids") or [])
                 _rebuild_active_session_source_ids_locked()
+        if source_ids_to_delete:
+            doc_checker_nlm.enqueue_source_deletion(source_ids_to_delete, runtime_dir=WEB_DIR / "runtime")
         self._send_json(200, {"ok": True})
 
     def handle_doc_check_analyze(self, payload: dict, preflight: dict, worker_slot_acquired: bool) -> bool:

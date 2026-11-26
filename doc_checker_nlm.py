@@ -15,6 +15,7 @@ import datetime
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -37,6 +38,7 @@ ROLLING_MIN_REMAINING_PCT = 25.0
 WEEKLY_MIN_REMAINING_PCT = 20.0
 NOTEBOOK_SOFT_SOURCE_CAP = 280
 SOURCE_MAX_AGE_DAYS = 7
+ORPHAN_CLEANUP_AGE_SECONDS = 1800
 AI_STAGE_DEADLINE_SECONDS = 360.0  # <= 6 phút mỗi lần gửi
 
 PROMPT_MAX_CHARS = 3000
@@ -50,6 +52,10 @@ _NLM_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE: dict[str, Any] = {"fetched_at": 0.0, "result": None}
 _SOURCE_LIST_CACHE: dict[str, Any] = {"notebook_id": "", "fetched_at": 0.0, "items": []}
 _INDEX_LOCK = threading.Lock()
+_NLM_DELETE_LOCK = threading.Lock()
+_NLM_DELETE_QUEUE: queue.Queue[dict[str, Any]] = queue.Queue()
+_NLM_DELETE_WORKER_LOCK = threading.Lock()
+_NLM_DELETE_WORKER_STARTED = False
 
 
 def _nlm_subprocess_env() -> dict[str, str]:
@@ -255,9 +261,11 @@ def compute_cleanup_plan(
     max_age_days: int = SOURCE_MAX_AGE_DAYS,
     soft_cap: int = NOTEBOOK_SOFT_SOURCE_CAP,
     incoming_count: int = 0,
+    orphan_max_age_seconds: int | None = None,
 ) -> dict[str, Any]:
     """
-    Hàm thuần tính kế hoạch dọn nguồn `C04_` quá 7 ngày và cắt tỉa khi tổng nguồn + incoming > 280.
+    Hàm thuần tính kế hoạch dọn nguồn `C04_` quá 7 ngày, nguồn mồ côi không thuộc phiên còn sống
+    (theo `orphan_max_age_seconds`: 0 khi khởi động, 1800s mỗi giờ) và cắt tỉa khi > 280.
     Không bao giờ đụng nguồn `KB_`, nguồn lạ, hay nguồn trong `active_session_source_ids`.
     """
     cur = time.time() if now is None else float(now)
@@ -270,6 +278,7 @@ def compute_cleanup_plan(
         logger.warning("Kho Card 04 co %s nguon khong khop KB_ hoac C04_ (giu nguyen, khong gui AI).", len(other_items))
 
     expired_ids: list[str] = []
+    orphan_ids: list[str] = []
     surviving_c04: list[dict[str, Any]] = []
     for item in c04_items:
         sid = item["id"]
@@ -280,10 +289,17 @@ def compute_cleanup_plan(
             age_seconds = 0.0
         if age_seconds >= max_age_seconds and sid not in protected:
             expired_ids.append(sid)
+        elif (
+            orphan_max_age_seconds is not None
+            and sid not in protected
+            and (orphan_max_age_seconds <= 0 or age_seconds >= orphan_max_age_seconds)
+        ):
+            orphan_ids.append(sid)
         else:
             surviving_c04.append(item)
 
-    projected_total = len(sources_list) - len(expired_ids) + max(0, int(incoming_count))
+    removed_before_trim = len(expired_ids) + len(orphan_ids)
+    projected_total = len(sources_list) - removed_before_trim + max(0, int(incoming_count))
     trim_ids: list[str] = []
     capacity_blocked = False
     if projected_total > soft_cap:
@@ -303,6 +319,7 @@ def compute_cleanup_plan(
         "c04_items": c04_items,
         "other_items": other_items,
         "expired_ids": expired_ids,
+        "orphan_ids": orphan_ids,
         "trim_ids": trim_ids,
         "capacity_blocked": capacity_blocked,
     }
@@ -829,35 +846,120 @@ def cleanup_stale_temp_dirs(base_tmp: Path | None = None):
         pass
 
 
+def delete_session_sources_sync(
+    source_ids: list[str],
+    runtime_dir: Path | None = None,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> list[str]:
+    """Xóa các source_id của một phiên đã kết thúc qua khóa tuần tự, cập nhật chỉ mục, chỉ ghi log số lượng."""
+    clean_ids = list(dict.fromkeys(str(s).strip() for s in (source_ids or []) if UUID_RE.match(str(s or "").strip())))
+    if not clean_ids:
+        return []
+    runner = nlm_runner or default_nlm_runner
+    with _NLM_DELETE_LOCK:
+        try:
+            deleted = delete_sources_in_batches(clean_ids, nlm_runner=runner)
+        except Exception as exc:
+            logger.warning("DocCheck xoa nguon phien loi (%s); se don lai trong buoc moi gio.", type(exc).__name__)
+            return []
+        if deleted:
+            remove_sources_from_index(deleted, runtime_dir=runtime_dir)
+        logger.info("DocCheck da xoa %s/%s nguon C04_ cua phien ket thuc.", len(deleted), len(clean_ids))
+        return deleted
+
+
+def _delete_worker_loop():
+    while True:
+        task = _NLM_DELETE_QUEUE.get()
+        try:
+            delete_session_sources_sync(
+                task.get("source_ids") or [],
+                runtime_dir=task.get("runtime_dir"),
+                nlm_runner=task.get("nlm_runner"),
+            )
+        except Exception as exc:
+            logger.warning("DocCheck delete worker loi (%s).", type(exc).__name__)
+        finally:
+            done_evt = task.get("done_event")
+            if done_evt is not None:
+                done_evt.set()
+            _NLM_DELETE_QUEUE.task_done()
+
+
+def _ensure_delete_worker():
+    global _NLM_DELETE_WORKER_STARTED
+    with _NLM_DELETE_WORKER_LOCK:
+        if not _NLM_DELETE_WORKER_STARTED:
+            t = threading.Thread(target=_delete_worker_loop, daemon=True, name="c04-delete-worker")
+            t.start()
+            _NLM_DELETE_WORKER_STARTED = True
+
+
+def enqueue_source_deletion(
+    source_ids: list[str],
+    runtime_dir: Path | None = None,
+    nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
+    done_event: threading.Event | None = None,
+) -> bool:
+    """Đưa danh sách source_id cần xóa vào hàng đợi luồng nền (không chặn request, không gọi nlm dưới lock)."""
+    clean_ids = list(dict.fromkeys(str(s).strip() for s in (source_ids or []) if UUID_RE.match(str(s or "").strip())))
+    if not clean_ids:
+        if done_event is not None:
+            done_event.set()
+        return False
+    _ensure_delete_worker()
+    captured_runner = nlm_runner or default_nlm_runner
+    _NLM_DELETE_QUEUE.put_nowait(
+        {
+            "source_ids": clean_ids,
+            "runtime_dir": runtime_dir,
+            "nlm_runner": captured_runner,
+            "done_event": done_event,
+        }
+    )
+    return True
+
+
 def run_startup_and_hourly_cleanup(
     notebook_id: str,
     get_active_ids_fn: Callable[[], set[str]],
     now: float | None = None,
     runtime_dir: Path | None = None,
     nlm_runner: Callable[..., tuple[int, str, str]] | None = None,
+    is_startup: bool = False,
+    orphan_max_age_seconds: int = ORPHAN_CLEANUP_AGE_SECONDS,
 ):
-    """Bước dọn nền R5-03: xóa mọi nguồn C04_ quá 7 ngày (không thuộc phiên còn sống), cập nhật chỉ mục."""
+    """
+    Bước dọn nền QĐ-10 & R5-03:
+    - Lúc khởi động (`is_startup=True`): xóa mọi nguồn C04_ trong sổ (trừ `active_session_source_ids`).
+    - Mỗi giờ (`is_startup=False`): xóa nguồn C04_ không thuộc phiên còn sống quá 30 phút, quá 7 ngày, hoặc vượt 280.
+    - Không bao giờ xóa KB_, README/SKILL, nguồn lạ hay nguồn phiên còn sống.
+    """
     nlm_runner = nlm_runner or default_nlm_runner
     nb_id = str(notebook_id or "").strip()
     if not nb_id or not UUID_RE.match(nb_id):
         return
     cur = time.time() if now is None else float(now)
+    orphan_age = 0 if is_startup else max(0, int(orphan_max_age_seconds))
     try:
-        sources = list_notebook_sources(nb_id, now=cur, nlm_runner=nlm_runner, force_refresh=True)
-        plan = compute_cleanup_plan(
-            sources,
-            active_session_source_ids=get_active_ids_fn(),
-            now=cur,
-            incoming_count=0,
-        )
-        to_delete = list(plan["expired_ids"]) + [s for s in plan["trim_ids"] if s not in plan["expired_ids"]]
-        deleted = []
-        if to_delete:
-            deleted = delete_sources_in_batches(to_delete, nlm_runner=nlm_runner)
-            if deleted:
-                remove_sources_from_index(deleted, runtime_dir=runtime_dir)
-        surviving_ids = {s["id"] for s in sources} - set(deleted)
-        prune_old_index_entries(surviving_ids, now=cur, runtime_dir=runtime_dir)
+        with _NLM_DELETE_LOCK:
+            sources = list_notebook_sources(nb_id, now=cur, nlm_runner=nlm_runner, force_refresh=True)
+            plan = compute_cleanup_plan(
+                sources,
+                active_session_source_ids=get_active_ids_fn(),
+                now=cur,
+                incoming_count=0,
+                orphan_max_age_seconds=orphan_age,
+            )
+            to_delete = list(dict.fromkeys(plan["expired_ids"] + plan["orphan_ids"] + plan["trim_ids"]))
+            deleted = []
+            if to_delete:
+                deleted = delete_sources_in_batches(to_delete, nlm_runner=nlm_runner)
+                if deleted:
+                    remove_sources_from_index(deleted, runtime_dir=runtime_dir)
+                logger.info("Buoc don C04 (%s) da xoa %s/%s nguon.", "startup" if is_startup else "hourly", len(deleted), len(to_delete))
+            surviving_ids = {s["id"] for s in sources} - set(deleted)
+            prune_old_index_entries(surviving_ids, now=cur, runtime_dir=runtime_dir)
     except Exception as exc:
         logger.warning("Buoc don C04 loi (%s), thu lai gio sau.", type(exc).__name__)
 
@@ -1068,16 +1170,22 @@ def _execute_doc_check_ai_stage_core(
                         raise RuntimeError(f"Upload failed rc={rc}")
                     sid = _extract_upload_source_id(out_str)
                     newly_uploaded_ids.append(sid)
+                    session_closed = False
                     with lock:
                         in_flight_set.add(sid)
                         sess = sessions_map.get(session_id)
-                        if sess:
+                        if sess is not None:
                             sess["source_ids"].append(sid)
                             sess["source_names"][sid] = orig_name
+                        else:
+                            session_closed = True
                         rebuild_active_fn()
                         job = jobs_map.get(job_id)
                         if job:
                             job["uploadDone"] = idx
+                    if session_closed:
+                        _rollback_turn()
+                        return {"aiStatus": "ai_error", "analysis": "", "aiPausedUntil": 0.0}
 
                 invalidate_source_list_cache()
                 uid_val = str((identity or {}).get("uid") or "")
@@ -1089,12 +1197,20 @@ def _execute_doc_check_ai_stage_core(
 
         with lock:
             sess = sessions_map.get(session_id)
-            session_turns = list((sess or {}).get("turns") or [])
-            session_source_ids = list((sess or {}).get("source_ids") or []) if not is_machine_kb else []
-            source_name_map = dict((sess or {}).get("source_names") or {}) if not is_machine_kb else {}
+            if sess is None:
+                session_closed_before_query = True
+            else:
+                session_closed_before_query = False
+                session_turns = list(sess.get("turns") or [])
+                session_source_ids = list(sess.get("source_ids") or []) if not is_machine_kb else []
+                source_name_map = dict(sess.get("source_names") or {}) if not is_machine_kb else {}
             job = jobs_map.get(job_id)
-            if job:
+            if job and not session_closed_before_query:
                 job["status"] = "ai_running"
+
+        if session_closed_before_query:
+            _rollback_turn()
+            return {"aiStatus": "ai_error", "analysis": "", "aiPausedUntil": 0.0}
 
         if not is_machine_kb and not session_source_ids and not kb_ids:
             refund_fn()
@@ -1156,9 +1272,9 @@ def _execute_doc_check_ai_stage_core(
         if not final_answer:
             raise RuntimeError("Empty answer after postprocess")
 
+        session_closed_after_query = False
         with lock:
             in_flight_set.difference_update(newly_uploaded_ids)
-            rebuild_active_fn()
             sess = sessions_map.get(session_id)
             if sess is not None:
                 sess["turns"].append(
@@ -1169,6 +1285,13 @@ def _execute_doc_check_ai_stage_core(
                     }
                 )
                 sess["last_used_at"] = time.time()
+            else:
+                session_closed_after_query = True
+            rebuild_active_fn()
+
+        if session_closed_after_query and newly_uploaded_ids:
+            delete_session_sources_sync(newly_uploaded_ids, runtime_dir=rt_dir, nlm_runner=nlm_runner)
+            return {"aiStatus": "ai_error", "analysis": "", "aiPausedUntil": 0.0}
 
         return {"aiStatus": "done", "analysis": final_answer, "aiPausedUntil": 0.0}
 

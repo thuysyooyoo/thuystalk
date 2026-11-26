@@ -715,6 +715,86 @@ class TestDocCheckerApi(unittest.TestCase):
         with srv._DOC_CHECK_LOCK:
             self.assertEqual(srv._DOC_CHECK_SESSIONS[rg["session"]]["file_count"], 0)
 
+    def test_pb10_end_expiry_and_nonblocking_when_nlm_hangs(self):
+        """PB10: /end xóa nguồn đúng phiên, hết hạn 12h xóa nguồn ngoài lock, /end trả 200 ngay cả khi nlm treo."""
+        src_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+        src_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+        deleted_batches: list[list[str]] = []
+        lock_held_during_nlm: list[bool] = []
+        release_hang_evt = threading.Event()
+        hang_once = {"active": False}
+        delete_done_evt = threading.Event()
+
+        def _fake_nlm(args, timeout=30.0):
+            lock_held_during_nlm.append(srv._DOC_CHECK_LOCK.locked())
+            if args[:3] == ["nlm", "source", "delete"]:
+                if hang_once["active"]:
+                    hang_once["active"] = False
+                    release_hang_evt.wait(timeout=5.0)
+                idx = args.index("--") + 1
+                deleted_batches.append(args[idx:])
+                delete_done_evt.set()
+                return 0, "{}", ""
+            return 1, "", "unexpected"
+
+        now_ts = time.time()
+        with srv._DOC_CHECK_LOCK:
+            srv._DOC_CHECK_SESSIONS["TEST_S_A"] = {
+                "session_id": "TEST_S_A",
+                "actor_type": "ip",
+                "actor_key": "127.0.0.1",
+                "files": [],
+                "file_hashes": set(),
+                "total_bytes": 0,
+                "file_count": 0,
+                "source_ids": [src_a],
+                "source_names": {src_a: "TEST_A.txt"},
+                "turns": [],
+                "mode": "ai",
+                "last_used_at": now_ts,
+            }
+            srv._DOC_CHECK_SESSIONS["TEST_S_B"] = {
+                "session_id": "TEST_S_B",
+                "actor_type": "ip",
+                "actor_key": "127.0.0.1",
+                "files": [],
+                "file_hashes": set(),
+                "total_bytes": 0,
+                "file_count": 0,
+                "source_ids": [src_b],
+                "source_names": {src_b: "TEST_B.txt"},
+                "turns": [],
+                "mode": "ai",
+                "last_used_at": now_ts,
+            }
+            srv._rebuild_active_session_source_ids_locked()
+
+        with mock.patch("doc_checker_nlm.default_nlm_runner", side_effect=_fake_nlm):
+            # 1. /end cho S_A khi nlm treo -> vẫn phải trả 200 ngay (< 0.5s), không chạm S_B
+            hang_once["active"] = True
+            t0 = time.monotonic()
+            st_end, d_end = self._req("POST", "/api/doc-check/end", {"session": "TEST_S_A"})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st_end, 200)
+            self.assertTrue(d_end["ok"])
+            self.assertLess(elapsed, 0.5)
+            release_hang_evt.set()
+            self.assertTrue(delete_done_evt.wait(timeout=3.0))
+            self.assertIn([src_a], deleted_batches)
+            with srv._DOC_CHECK_LOCK:
+                self.assertIn("TEST_S_B", srv._DOC_CHECK_SESSIONS)
+                self.assertIn(src_b, srv._ACTIVE_SESSION_SOURCE_IDS)
+
+            # 2. Hết hạn > 12h cho S_B -> _prune xóa S_B và kích hoạt xóa nền ngoài _DOC_CHECK_LOCK
+            deleted_batches.clear()
+            delete_done_evt.clear()
+            with srv._DOC_CHECK_LOCK:
+                srv._DOC_CHECK_SESSIONS["TEST_S_B"]["last_used_at"] = now_ts - srv.DOC_CHECK_SESSION_TTL_SECONDS - 60
+                srv._prune_doc_check_state_locked(now_ts)
+            self.assertTrue(delete_done_evt.wait(timeout=3.0))
+            self.assertEqual(deleted_batches, [[src_b]])
+            self.assertTrue(lock_held_during_nlm and all(not held for held in lock_held_during_nlm))
+
 
 if __name__ == "__main__":
     unittest.main()

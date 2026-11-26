@@ -419,6 +419,123 @@ class TestDocCheckerNlm(unittest.TestCase):
                 python_exe=r"C:\fake\uv\tools\notebooklm-mcp-cli\Scripts\python.exe",
             )
 
+    def test_pb10_startup_and_hourly_cleanup_preserves_kb_and_young_live_sources(self):
+        """PB10: khởi động xóa hết C04_ giữ KB_/README/SKILL; mỗi giờ giữ phiên sống & C04_ < 30 phút, xóa mồ côi > 30 phút."""
+        tz_vn = nlm_mod.VN_TZ
+        now_ts = nlm_mod.datetime.datetime(2026, 11, 26, 11, 0, tzinfo=tz_vn).timestamp()
+
+        id_kb = "10000000-0000-4000-8000-000000000001"
+        id_readme = "10000000-0000-4000-8000-000000000002"
+        id_skill = "10000000-0000-4000-8000-000000000003"
+        id_c04_young = "20000000-0000-4000-8000-000000000015"     # 15 phút trước
+        id_c04_orphan = "20000000-0000-4000-8000-000000000045"    # 45 phút trước (mồ côi)
+        id_c04_live = "20000000-0000-4000-8000-000000000120"      # 2 giờ trước (phiên đang sống)
+
+        sources_payload = [
+            {"id": id_kb, "title": "KB_ChuyenDe.md"},
+            {"id": id_readme, "title": "README[1].md"},
+            {"id": id_skill, "title": "SKILL[1].md"},
+            {"id": id_c04_young, "title": "C04_20261126-1045_YOUNG1_1.txt"},
+            {"id": id_c04_orphan, "title": "C04_20261126-1015_ORPHN1_1.txt"},
+            {"id": id_c04_live, "title": "C04_20261126-0900_LIVE01_1.txt"},
+        ]
+
+        deleted_calls: list[list[str]] = []
+
+        def _fake_nlm(args, timeout=30.0):
+            if args[:3] == ["nlm", "source", "list"]:
+                return 0, json.dumps(sources_payload), ""
+            if args[:3] == ["nlm", "source", "delete"]:
+                idx = args.index("--") + 1
+                batch = args[idx:]
+                deleted_calls.append(batch)
+                return 0, json.dumps({"deleted": batch}), ""
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory(prefix="c04_pb10_clean_") as tmp:
+            rt = Path(tmp)
+            # 1. Startup (is_startup=True, không có phiên sống): xóa hết C04_, giữ KB_/README/SKILL
+            nlm_mod.run_startup_and_hourly_cleanup(
+                NB_UUID,
+                get_active_ids_fn=lambda: set(),
+                now=now_ts,
+                runtime_dir=rt,
+                nlm_runner=_fake_nlm,
+                is_startup=True,
+            )
+            self.assertEqual(len(deleted_calls), 1)
+            self.assertEqual(set(deleted_calls[0]), {id_c04_young, id_c04_orphan, id_c04_live})
+
+            # 2. Hourly (is_startup=False): giữ live + <30p + KB_/README/SKILL, chỉ xóa orphan > 30 phút
+            deleted_calls.clear()
+            nlm_mod.run_startup_and_hourly_cleanup(
+                NB_UUID,
+                get_active_ids_fn=lambda: {id_c04_live},
+                now=now_ts,
+                runtime_dir=rt,
+                nlm_runner=_fake_nlm,
+                is_startup=False,
+            )
+            self.assertEqual(len(deleted_calls), 1)
+            self.assertEqual(deleted_calls[0], [id_c04_orphan])
+
+    def test_pb10_mid_job_session_close_deletes_newly_uploaded_sources(self):
+        """PB10: đóng phiên giữa lúc job đang tải nguồn/chạy AI thì job tự xóa ngay nguồn vừa tải."""
+        for close_phase in ("during_upload", "during_query"):
+            with tempfile.TemporaryDirectory(prefix=f"c04_pb10_{close_phase}_") as tmp:
+                rt = Path(tmp)
+                lock = threading.Lock()
+                sessions = {"S_MID": {"session_id": "S_MID", "source_ids": [], "source_names": {}, "turns": [], "last_used_at": time.time()}}
+                jobs = {"J_MID": {"job_id": "J_MID", "status": "rules_done", "uploadDone": 0, "uploadTotal": 0}}
+                in_flight: set[str] = set()
+                deleted_ids: list[str] = []
+
+                def _mock_nlm(args, timeout=30.0):
+                    if args[:2] == ["nlm", "usage"]:
+                        return 0, json.dumps({"windows": [{"window": "rolling", "percent_remaining": 80.0}, {"window": "weekly", "percent_remaining": 80.0}]}), ""
+                    if args[:3] == ["nlm", "source", "list"]:
+                        return 0, json.dumps([{"id": KB_UUID_1, "title": "KB_Doc.md"}]), ""
+                    if args[:3] == ["nlm", "source", "add"]:
+                        if close_phase == "during_upload":
+                            with lock:
+                                sessions.pop("S_MID", None)
+                        return 0, json.dumps({"id": UP_UUID_1}), ""
+                    if args[:3] == ["nlm", "query", "notebook"]:
+                        if close_phase == "during_query":
+                            with lock:
+                                sessions.pop("S_MID", None)
+                        return 0, json.dumps({"answer": "Phan tich TEST", "conversation_id": "CONV_MID", "sources_used": [KB_UUID_1, UP_UUID_1], "citations": {"1": UP_UUID_1}, "references": [{"citation_number": 1, "source_id": UP_UUID_1}]}), ""
+                    if args[:3] == ["nlm", "source", "delete"]:
+                        deleted_ids.extend(args[args.index("--") + 1 :])
+                        return 0, "{}", ""
+                    return 1, "", "unknown"
+
+                nlm_mod.execute_doc_check_ai_stage(
+                    job_id="J_MID",
+                    session_id="S_MID",
+                    mode="ai",
+                    notes="TEST mid close",
+                    upload_items=[("TEST_MID.txt", ".txt", b"Invoice 123")],
+                    rule_result=None,
+                    identity={"uid": "U1", "email": "test@example.com"},
+                    lock=lock,
+                    jobs_map=jobs,
+                    sessions_map=sessions,
+                    in_flight_set=in_flight,
+                    rebuild_active_fn=lambda: None,
+                    refund_fn=lambda: None,
+                    base_postprocessor=lambda t: t,
+                    notebook_id=NB_UUID,
+                    runtime_dir=rt,
+                    nlm_runner=_mock_nlm,
+                    chat_deleter=lambda nb, cid: True,
+                )
+                self.assertIn(UP_UUID_1, deleted_ids)
+                self.assertEqual(in_flight, set())
+                idx_file = rt / "c04_sources.json"
+                idx_data = nlm_mod._read_source_index_locked(idx_file) if idx_file.exists() else []
+                self.assertFalse(any(it.get("source_id") == UP_UUID_1 for it in idx_data))
+
 
 if __name__ == "__main__":
     unittest.main()
