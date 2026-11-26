@@ -841,17 +841,19 @@ def remove_sources_from_index(source_ids: list[str], runtime_dir: Path | None = 
             _write_source_index_locked(idx_file, kept)
 
 
-def prune_old_index_entries(existing_notebook_source_ids: set[str], now: float | None = None, runtime_dir: Path | None = None):
-    """Bỏ các mục quá 7 ngày trong chỉ mục mà nguồn không còn trong sổ (R5-03)."""
-    cur = time.time() if now is None else float(now)
-    cutoff = cur - SOURCE_MAX_AGE_DAYS * 86400.0
+def prune_old_index_entries(
+    existing_notebook_source_ids: set[str],
+    now: float | None = None,
+    runtime_dir: Path | None = None,
+    active_session_source_ids: set[str] | None = None,
+):
+    """PB15 / QĐ-10: bỏ ngay mục chỉ mục (uid, email) khi nguồn không còn trong sổ và không thuộc phiên đang chạy."""
+    _ = now
+    keep_ids = set(existing_notebook_source_ids or set()) | set(active_session_source_ids or set())
     idx_file = _index_path(runtime_dir)
     with _INDEX_LOCK:
         records = _read_source_index_locked(idx_file)
-        kept = [
-            r for r in records
-            if not (float(r.get("createdAtTs", 0)) < cutoff and r.get("source_id") not in existing_notebook_source_ids)
-        ]
+        kept = [r for r in records if r.get("source_id") in keep_ids]
         if len(kept) != len(records):
             _write_source_index_locked(idx_file, kept)
 
@@ -980,7 +982,12 @@ def run_startup_and_hourly_cleanup(
                     remove_sources_from_index(deleted, runtime_dir=runtime_dir)
                 logger.info("Buoc don C04 (%s) da xoa %s/%s nguon.", "startup" if is_startup else "hourly", len(deleted), len(to_delete))
             surviving_ids = {s["id"] for s in sources} - set(deleted)
-            prune_old_index_entries(surviving_ids, now=cur, runtime_dir=runtime_dir)
+            prune_old_index_entries(
+                surviving_ids,
+                now=cur,
+                runtime_dir=runtime_dir,
+                active_session_source_ids=get_active_ids_fn(),
+            )
     except Exception as exc:
         logger.warning("Buoc don C04 loi (%s), thu lai gio sau.", type(exc).__name__)
 

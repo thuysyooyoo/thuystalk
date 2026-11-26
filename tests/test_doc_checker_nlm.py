@@ -599,6 +599,75 @@ class TestDocCheckerNlm(unittest.TestCase):
             self.assertIn("`TEST_HOA_DON_ANH_KHO.jpg`", res["analysis"])
             self.assertIn("[TEST_HOA_DON_ANH_KHO.jpg]", res["analysis"])
 
+    def test_pb15_prune_index_immediately_removes_missing_sources(self):
+        """PB15: dọn khởi động và mỗi giờ phải xóa ngay mục uid/email khỏi c04_sources.json khi nguồn không còn trong sổ."""
+        tz_vn = nlm_mod.VN_TZ
+        now_ts = nlm_mod.datetime.datetime(2026, 11, 26, 11, 15, tzinfo=tz_vn).timestamp()
+        ext_deleted_id = "e4841278-0000-4000-8000-000000000099"
+        surviving_young_id = "20000000-0000-4000-8000-000000000088"
+
+        with tempfile.TemporaryDirectory(prefix="c04_pb15_") as tmp:
+            rt = Path(tmp)
+            # Cả 2 mục chỉ mới tạo 10 phút (< 7 ngày), nhưng ext_deleted_id đã bị xóa ngoài sổ
+            nlm_mod.record_uploaded_sources_index(
+                "S_OLD",
+                [ext_deleted_id],
+                uid="UID_EXT_DEL",
+                email="ext_del@example.com",
+                now=now_ts - 600,
+                runtime_dir=rt,
+            )
+            nlm_mod.record_uploaded_sources_index(
+                "S_KEEP",
+                [surviving_young_id],
+                uid="UID_KEEP",
+                email="keep@example.com",
+                now=now_ts - 600,
+                runtime_dir=rt,
+            )
+
+            def _fake_nlm_hourly(args, timeout=30.0):
+                if args[:3] == ["nlm", "source", "list"]:
+                    return 0, json.dumps([
+                        {"id": KB_UUID_1, "title": "KB_Doc.md"},
+                        {"id": surviving_young_id, "title": "C04_20261126-1105_KEEP01_1.txt"},
+                    ]), ""
+                return 0, "{}", ""
+
+            # 1. Dọn mỗi giờ: ext_deleted_id không còn trong sổ -> xóa ngay khỏi c04_sources.json dù mới 10 phút
+            nlm_mod.run_startup_and_hourly_cleanup(
+                NB_UUID,
+                get_active_ids_fn=lambda: set(),
+                now=now_ts,
+                runtime_dir=rt,
+                nlm_runner=_fake_nlm_hourly,
+                is_startup=False,
+            )
+            recs_after_hourly = nlm_mod._read_source_index_locked(rt / "c04_sources.json")
+            self.assertEqual([r["source_id"] for r in recs_after_hourly], [surviving_young_id])
+
+            # 2. Dọn lúc khởi động: nếu surviving_young_id không còn phiên -> xóa ở sổ và xóa luôn khỏi chỉ mục
+            def _fake_nlm_startup(args, timeout=30.0):
+                if args[:3] == ["nlm", "source", "list"]:
+                    return 0, json.dumps([
+                        {"id": KB_UUID_1, "title": "KB_Doc.md"},
+                        {"id": surviving_young_id, "title": "C04_20261126-1105_KEEP01_1.txt"},
+                    ]), ""
+                if args[:3] == ["nlm", "source", "delete"]:
+                    return 0, json.dumps({"deleted": args[args.index("--") + 1 :]}), ""
+                return 0, "{}", ""
+
+            nlm_mod.run_startup_and_hourly_cleanup(
+                NB_UUID,
+                get_active_ids_fn=lambda: set(),
+                now=now_ts,
+                runtime_dir=rt,
+                nlm_runner=_fake_nlm_startup,
+                is_startup=True,
+            )
+            recs_after_startup = nlm_mod._read_source_index_locked(rt / "c04_sources.json")
+            self.assertEqual(recs_after_startup, [])
+
 
 if __name__ == "__main__":
     unittest.main()
