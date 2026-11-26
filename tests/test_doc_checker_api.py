@@ -378,11 +378,13 @@ class TestDocCheckerApi(unittest.TestCase):
             )
             self.assertEqual(st_nover, 400)
 
-            # 3. Tạo phiên qua analyze để có hash khớp
+            # 3. Tạo phiên qua analyze với tệp đọc được để có kết quả đối chiếu & hash khớp
+            inv_txt_bytes = b"COMMERCIAL INVOICE\nInvoice No: TEST-INV-01\nGross Weight: 100 kg\n"
+            inv_txt_b64 = base64.b64encode(inv_txt_bytes).decode("ascii")
             st, res_a = self._req(
                 "POST",
                 "/api/doc-check/analyze",
-                {"files": [{"name": "TEST_chungtu.pdf", "contentBase64": pdf_b64}]},
+                {"files": [{"name": "TEST_chungtu.txt", "contentBase64": inv_txt_b64}]},
                 headers={"Authorization": "Bearer TOK_S"},
             )
             self.assertEqual(st, 200)
@@ -400,7 +402,7 @@ class TestDocCheckerApi(unittest.TestCase):
                     "consent": True,
                     "consentVersion": 2,
                     "session": sess_id,
-                    "files": [{"name": "TEST_chungtu.pdf", "contentBase64": pdf_b64}],
+                    "files": [{"name": "TEST_chungtu.txt", "contentBase64": inv_txt_b64}],
                 },
                 headers={"Authorization": "Bearer TOK_S"},
             )
@@ -411,7 +413,7 @@ class TestDocCheckerApi(unittest.TestCase):
             self.assertEqual(rcpts, ["thuystalk.official@gmail.com"])
             self.assertNotIn("Bcc: evil@attacker.com\r\n", raw_eml)
             self.assertIn("Reply-To: test.sender@example.com", raw_eml)
-            self.assertIn("Content-Type: application/pdf", raw_eml)
+            self.assertIn("Content-Type: text/plain", raw_eml)
             # PB7: nội dung thư và các part văn bản không chứa mã nội bộ /s36
             import email
             parsed_msg = email.message_from_string(raw_eml)
@@ -611,6 +613,107 @@ class TestDocCheckerApi(unittest.TestCase):
             self.assertEqual(q_paused["mode"], "machine")
             self.assertEqual(q_paused["modeReason"], "ai_paused")
             self.assertGreater(q_paused["aiPausedUntil"], time.time())
+
+    def test_pb9_refunded_turn_does_not_keep_files_or_duplicate_on_resend(self):
+        """PB9: Lượt bị hoàn (AI tắt / khách gửi ảnh không câu hỏi) không giữ tệp vào phiên, không trừ lượt và gửi lại không trùng bản ghi."""
+        import zlib, struct
+
+        def _png_chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00\xff\x00\x00")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        fake_user = (True, 200, {"uid": "TEST_UID_PB9", "email": "pb9@example.com"}, "")
+
+        # 1. Đã đăng nhập, AI tắt -> gửi 1 ảnh không câu hỏi -> refunded=True, quota vẫn 10/10, phiên không giữ tệp
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 2)), \
+             mock.patch.dict(srv.os.environ, {"THUYSTALK_DOCCHECK_NOTEBOOK_ID": ""}, clear=False):
+            st, r1 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"files": [{"name": "TEST_scan.png", "contentBase64": png_b64}], "notes": ""},
+                headers={"Authorization": "Bearer TOK_PB9"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(r1["mode"], "machine")
+            self.assertEqual(r1["modeReason"], "ai_off")
+            j1 = self._wait_job_done(r1["jobId"])
+            self.assertTrue(j1["refunded"])
+            self.assertEqual(j1["aiStatus"], "ai_off")
+            self.assertEqual(j1["remaining"], 10)
+            self.assertEqual(j1["limit"], 10)
+            self.assertTrue(j1.get("ruleResult") and j1["files"])
+
+            with srv._DOC_CHECK_LOCK:
+                sess = srv._DOC_CHECK_SESSIONS.get(r1["session"])
+                self.assertIsNotNone(sess)
+                self.assertEqual(sess["file_count"], 0)
+                self.assertEqual(len(sess["files"]), 0)
+                self.assertEqual(len(sess["file_hashes"]), 0)
+
+            # 2. Gửi lại cùng ảnh khi AI vẫn tắt -> vẫn được gửi lại, vẫn hoàn lượt, phiên vẫn 0 tệp
+            st2, r2 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": r1["session"], "files": [{"name": "TEST_scan.png", "contentBase64": png_b64}], "notes": ""},
+                headers={"Authorization": "Bearer TOK_PB9"},
+            )
+            self.assertEqual(st2, 200)
+            j2 = self._wait_job_done(r2["jobId"])
+            self.assertTrue(j2["refunded"])
+            with srv._DOC_CHECK_LOCK:
+                self.assertEqual(srv._DOC_CHECK_SESSIONS[r1["session"]]["file_count"], 0)
+
+        # 3. Khi AI bật trở lại -> gửi lại cùng ảnh vào chính phiên đó -> ghi đúng 1 tệp; gửi thêm lần nữa cũng không trùng
+        def _fake_ai_stage(**kwargs):
+            return {"aiStatus": "done", "analysis": "TEST OK", "aiPausedUntil": 0.0}
+
+        with mock.patch.object(srv.ThuysTalkRequestHandler, "_verify_firebase_id_token", return_value=fake_user), \
+             mock.patch.object(srv, "_fetch_learner_consent_version", return_value=(True, 2)), \
+             mock.patch.dict(srv.os.environ, {"THUYSTALK_DOCCHECK_NOTEBOOK_ID": FAKE_KHO_E_UUID}, clear=False), \
+             mock.patch.object(srv, "_DOC_CHECK_AI_QUOTA_CHECKER", return_value=(True, "", 0.0)), \
+             mock.patch.object(srv, "_DOC_CHECK_AI_STAGE_RUNNER", side_effect=_fake_ai_stage):
+            st3, r3 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": r1["session"], "files": [{"name": "TEST_scan.png", "contentBase64": png_b64}], "notes": ""},
+                headers={"Authorization": "Bearer TOK_PB9"},
+            )
+            self.assertEqual(st3, 200)
+            j3 = self._wait_job_done(r3["jobId"])
+            self.assertFalse(j3["refunded"])
+            self.assertEqual(j3["aiStatus"], "done")
+            with srv._DOC_CHECK_LOCK:
+                self.assertEqual(srv._DOC_CHECK_SESSIONS[r1["session"]]["file_count"], 1)
+
+            st4, r4 = self._req(
+                "POST",
+                "/api/doc-check/analyze",
+                {"session": r1["session"], "files": [{"name": "TEST_scan.png", "contentBase64": png_b64}], "notes": ""},
+                headers={"Authorization": "Bearer TOK_PB9"},
+            )
+            self.assertEqual(st4, 200)
+            self._wait_job_done(r4["jobId"])
+            with srv._DOC_CHECK_LOCK:
+                self.assertEqual(srv._DOC_CHECK_SESSIONS[r1["session"]]["file_count"], 1)
+
+        # 4. Khách chưa đăng nhập gửi 1 ảnh không câu hỏi -> refunded=True, remaining vẫn 2, phiên 0 tệp
+        st_g, rg = self._req(
+            "POST",
+            "/api/doc-check/analyze",
+            {"files": [{"name": "TEST_guest_scan.png", "contentBase64": png_b64}], "notes": ""},
+        )
+        self.assertEqual(st_g, 200)
+        jg = self._wait_job_done(rg["jobId"])
+        self.assertTrue(jg["refunded"])
+        self.assertEqual(jg["aiStatus"], "ai_login")
+        self.assertEqual(jg["remaining"], 2)
+        with srv._DOC_CHECK_LOCK:
+            self.assertEqual(srv._DOC_CHECK_SESSIONS[rg["session"]]["file_count"], 0)
 
 
 if __name__ == "__main__":

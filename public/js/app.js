@@ -4230,6 +4230,7 @@
       sessionFilesCount: 0,
       sessionTotalBytes: 0,
       queuedFiles: [],
+      pendingSubmitFiles: [],
       ramFiles: [],
       uploadedSummaries: [],
       uploadedWithAi: false,
@@ -4687,7 +4688,16 @@
           const n = Math.min(localRem, serverRem);
           docCheckQuotaBadge.textContent = `Còn ${n} lượt trước khi đăng nhập`;
         } else if (typeof docCheckState.quotaRemaining === "number" && typeof docCheckState.quotaLimit === "number") {
-          const modeLabel = docCheckState.lastMode === "ai" ? "Chế độ: AI" : "Chế độ: Máy";
+          const reasonSuffixMap = {
+            ai_off: " (AI tạm tắt)",
+            ai_paused: " (AI tạm nghỉ)",
+            ai_limit: " (hết lượt AI hôm nay)",
+            consent: " (chưa đồng ý Điều 6)",
+            ai_consent: " (chưa đồng ý Điều 6)"
+          };
+          const modeLabel = docCheckState.lastMode === "ai"
+            ? "Chế độ: AI"
+            : `Chế độ: Máy${reasonSuffixMap[docCheckState.modeReason] || ""}`;
           docCheckQuotaBadge.textContent = `Còn ${docCheckState.quotaRemaining}/${docCheckState.quotaLimit} lượt · ${modeLabel}`;
         } else {
           docCheckQuotaBadge.textContent = "Đã đăng nhập · Sẵn sàng";
@@ -4798,6 +4808,7 @@
       docCheckState.sessionFilesCount = 0;
       docCheckState.sessionTotalBytes = 0;
       docCheckState.queuedFiles = [];
+      docCheckState.pendingSubmitFiles = [];
       docCheckState.ramFiles = [];
       docCheckState.uploadedSummaries = [];
       docCheckState.uploadedWithAi = false;
@@ -5008,10 +5019,65 @@
             incrementGuestDocCheckUsedCount();
           }
 
+          const settledFiles = docCheckState.pendingSubmitFiles.slice();
+          docCheckState.pendingSubmitFiles = [];
+          if (settledFiles.length) {
+            if (job.refunded) {
+              for (const f of settledFiles) {
+                const dupQ = docCheckState.queuedFiles.some(
+                  (q) => q.name === f.name && q.size === f.size && q.lastModified === f.lastModified
+                );
+                if (!dupQ) docCheckState.queuedFiles.push(f);
+              }
+            } else {
+              for (const f of settledFiles) {
+                const dupU = docCheckState.uploadedSummaries.some(
+                  (u) => u.name === f.name && u.size === f.size
+                );
+                if (!dupU) {
+                  docCheckState.sessionFilesCount += 1;
+                  docCheckState.sessionTotalBytes += (f.size || 0);
+                  docCheckState.uploadedSummaries.push({
+                    name: f.name,
+                    size: f.size || 0,
+                    isImage: DOCCHECK_IMAGE_EXT.has(getDocFileExt(f.name))
+                  });
+                }
+              }
+              docCheckState.queuedFiles = docCheckState.queuedFiles.filter(
+                (q) => !settledFiles.some((s) => s.name === q.name && s.size === q.size && s.lastModified === q.lastModified)
+              );
+            }
+            if (docCheckFileInput) docCheckFileInput.value = "";
+            renderDocCheckChips();
+          }
+
           if (job.refunded) {
-            appendDocCheckLoginPromptBubble(
-              "Ảnh chụp và bản scan cần đăng nhập để AI đọc. Lượt kiểm tra miễn phí của bạn đã được hoàn lại."
-            );
+            if (!isDocCheckLoggedIn()) {
+              appendDocCheckLoginPromptBubble(
+                "Ảnh chụp và bản scan cần đăng nhập để AI đọc. Lượt kiểm tra miễn phí của bạn đã được hoàn lại."
+              );
+            } else {
+              const stReason = job.aiStatus || docCheckState.modeReason || "ai_off";
+              let refundMsg = 'Hệ thống chưa chạy được chế độ AI cho ảnh/bản scan lúc này; lượt của bạn đã được hoàn. Tệp vẫn được giữ nguyên để bạn bấm "Kiểm tra" lại.';
+              if (stReason === "ai_off") {
+                refundMsg = 'AI Kho E đang tạm tắt nên chưa đọc được ảnh/bản scan; lượt của bạn đã được hoàn. Tệp vẫn giữ nguyên, bấm "Kiểm tra" lại khi AI mở.';
+              } else if (stReason === "ai_paused") {
+                let untilStr = "";
+                if (job.aiPausedUntil && Number(job.aiPausedUntil) > 0) {
+                  try {
+                    untilStr = " tới " + new Date(Number(job.aiPausedUntil) * 1000).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+                  } catch (e) {}
+                }
+                refundMsg = `AI Kho E đang tạm nghỉ${untilStr} nên chưa đọc được ảnh/bản scan; lượt của bạn đã được hoàn. Tệp vẫn giữ nguyên, bấm "Kiểm tra" lại khi AI mở.`;
+              } else if (stReason === "ai_limit") {
+                refundMsg = 'Hôm nay hệ thống đã hết lượt AI nên chưa đọc được ảnh/bản scan; lượt của bạn đã được hoàn. Tệp vẫn giữ nguyên, bấm "Kiểm tra" lại khi có lượt mới.';
+              } else if (stReason === "ai_consent" || stReason === "consent") {
+                docCheckState.consentUpdateRequired = true;
+                refundMsg = 'Hãy bấm "Đồng ý" ở thanh Điều 6 phía trên để AI đọc ảnh/bản scan, rồi bấm "Kiểm tra" lại (lượt vừa gửi đã được hoàn).';
+              }
+              appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(refundMsg)}</p>`);
+            }
           } else if (job.aiStatus === "done" && job.analysis) {
             if (job.mode === "ai") docCheckState.uploadedWithAi = true;
             const discHtml = job.disclaimer
@@ -5042,6 +5108,7 @@
           setDocCheckProgress(false, 0, "");
           docCheckState.isSubmitting = false;
           docCheckState.activeJobId = "";
+          docCheckState.pendingSubmitFiles = [];
           appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(job.error || "Đã xảy ra lỗi khi kiểm tra bộ chứng từ.")}</p>`);
           fetchDocCheckQuota();
           return;
@@ -5051,6 +5118,7 @@
       } catch (err) {
         setDocCheckProgress(false, 0, "");
         docCheckState.isSubmitting = false;
+        docCheckState.pendingSubmitFiles = [];
         appendDocCheckBubble("ai", `<p class="ai-chat-p">${escapeHtml(err && err.message ? err.message : "Mất kết nối khi theo dõi kết quả.")}</p>`);
       }
     };
@@ -5159,24 +5227,14 @@
         if (typeof data.remaining === "number") docCheckState.quotaRemaining = data.remaining;
         if (typeof data.limit === "number") docCheckState.quotaLimit = data.limit;
 
+        docCheckState.pendingSubmitFiles = filesToSend.slice();
         if (filesToSend.length) {
           for (const f of filesToSend) {
             const existsRam = docCheckState.ramFiles.some(
               (r) => r.name === f.name && r.size === f.size && r.lastModified === f.lastModified
             );
             if (!existsRam) docCheckState.ramFiles.push(f);
-            docCheckState.sessionFilesCount += 1;
-            docCheckState.sessionTotalBytes += (f.size || 0);
-            docCheckState.uploadedSummaries.push({
-              name: f.name,
-              size: f.size || 0,
-              isImage: DOCCHECK_IMAGE_EXT.has(getDocFileExt(f.name))
-            });
           }
-          docCheckState.queuedFiles = docCheckState.queuedFiles.filter(
-            (q) => !filesToSend.some((s) => s.name === q.name && s.size === q.size && s.lastModified === q.lastModified)
-          );
-          if (docCheckFileInput) docCheckFileInput.value = "";
           if (docCheckState.lastMode === "ai") docCheckState.uploadedWithAi = true;
         }
         renderDocCheckChips();

@@ -1350,18 +1350,31 @@ def _execute_doc_check_job_worker(
             # Thả bytes thô khỏi dict ngay khi không còn cần ở bước extract
             file_item["bytes"] = b""
 
+        # G-C04-R6-05 + PB9: Chế độ máy, có tệp gửi lên nhưng không đọc được tệp nào (toàn ảnh/scan/lỗi) và không có câu hỏi -> hoàn lượt & không giữ bản ghi tệp trong phiên
+        readable_new = sum(1 for r in new_session_records if r["status"] == "đọc được")
+        refunded = bool(mode == "machine" and decoded_files and readable_new == 0 and not notes)
+
         with _DOC_CHECK_LOCK:
             sess = _DOC_CHECK_SESSIONS.get(session_id)
             if not sess:
                 raise RuntimeError("session_missing")
-            sess["files"].extend(new_session_records)
-            for rec in new_session_records:
-                sess["file_hashes"].add(rec["sha256"])
-            sess["total_bytes"] += sum(r["size"] for r in new_session_records)
-            sess["file_count"] = len(sess["files"])
+            existing_files_snapshot = list(sess["files"])
+            existing_pairs_snapshot = {(r["filename"], r["sha256"]) for r in existing_files_snapshot}
+            if not refunded:
+                added_bytes = 0
+                for rec in new_session_records:
+                    pair = (rec["filename"], rec["sha256"])
+                    if pair in existing_pairs_snapshot:
+                        continue
+                    sess["files"].append(rec)
+                    sess["file_hashes"].add(rec["sha256"])
+                    existing_pairs_snapshot.add(pair)
+                    added_bytes += rec["size"]
+                sess["total_bytes"] += added_bytes
+                sess["file_count"] = len(sess["files"])
             sess["mode"] = mode
             sess["last_used_at"] = now
-            all_session_files = list(sess["files"])
+            all_session_files = list(sess["files"]) if not refunded else (existing_files_snapshot + new_session_records)
 
         rule_result = doc_checker_rules.evaluate_session_rules(
             all_session_files,
@@ -1371,7 +1384,8 @@ def _execute_doc_check_job_worker(
         with _DOC_CHECK_LOCK:
             sess = _DOC_CHECK_SESSIONS.get(session_id)
             if sess:
-                sess["latest_rule_result"] = rule_result
+                if not refunded:
+                    sess["latest_rule_result"] = rule_result
                 sess["last_used_at"] = time.time()
             job = _DOC_CHECK_JOBS.get(job_id)
             if job:
@@ -1379,12 +1393,8 @@ def _execute_doc_check_job_worker(
                 job["ruleResult"] = rule_result
                 job["files"] = rule_result.get("files", [])
 
-        # G-C04-R6-05: Chế độ máy, có tệp gửi lên nhưng không đọc được tệp nào (toàn ảnh/scan/lỗi) và không có câu hỏi -> hoàn lượt
-        readable_new = sum(1 for r in new_session_records if r["status"] == "đọc được")
-        refunded = False
-        if mode == "machine" and decoded_files and readable_new == 0 and not notes:
+        if refunded:
             _refund_doc_check_daily_turn(actor_type, actor_key, day_key, daily_token_ts, ai_site_token_ts)
-            refunded = True
             daily_token_ts = None
             ai_site_token_ts = None
 
