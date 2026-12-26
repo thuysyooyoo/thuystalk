@@ -1,0 +1,30 @@
+# Dependencies & build
+/node_modules
+/.next
+/out
+/build
+/coverage
+
+# Local environment & Vercel
+.env
+.env.*
+!.env.example
+.vercel
+
+# Firebase Admin & cryptographic keys
+*firebase-adminsdk*.json
+serviceAccountKey*.json
+*.pem
+*.key
+.device_code_secret
+
+# OS / Editor / Local caches
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts
+.claude/
+.review/
+
+# Local handoff notes
+HANDOFF_PHIEN_2026_12_25.md

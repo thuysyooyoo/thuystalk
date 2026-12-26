@@ -1,0 +1,122 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // SEC-07: Admin & Assistant roles via Firebase Custom Claims only (never hardcoded emails in rules/client)
+    function isAdmin() {
+      return isVerifiedUser()
+        && (request.auth.token.role == 'admin' || request.auth.token.admin == true);
+    }
+
+    function isAssistant() {
+      return isVerifiedUser()
+        && request.auth.token.role == 'assistant';
+    }
+
+    // SEC-04: Strictly whitelist editable profile fields and forbid role/plan escalation
+    function isValidLearnerSelfWrite(uid) {
+      let d = request.resource.data;
+      return isVerifiedUser()
+        && request.auth.uid == uid
+        && d.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'company', 'progress', 'updatedAt'])
+        && (!('uid' in d) || d.uid == uid)
+        && (!('email' in d) || (d.email is string && request.auth.token.email is string && d.email.lower() == request.auth.token.email.lower()))
+        && (!('displayName' in d) || (d.displayName is string && d.displayName.size() <= 120))
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 40))
+        && (!('company' in d) || (d.company is string && d.company.size() <= 180))
+        && (!('updatedAt' in d) || d.updatedAt == request.time);
+    }
+
+    // 1. Public-read CMS content (Admin-only writes; drafts/unpublished/deleted protected on Client SDK)
+    match /articles/{docId} {
+      allow read: if isAdmin()
+        || (!('deleted' in resource.data && resource.data.deleted == true)
+            && (!('publishStatus' in resource.data) || resource.data.publishStatus == 'published'));
+      allow write: if isAdmin();
+    }
+    match /videos/{docId} {
+      allow read: if isAdmin()
+        || (!('deleted' in resource.data && resource.data.deleted == true)
+            && (!('publishStatus' in resource.data) || resource.data.publishStatus == 'published'));
+      allow write: if isAdmin();
+    }
+    match /courses/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /site_settings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 2. Server-only & Admin Internal Collections (SEC-05, SEC-09, SEC-14)
+    // Leads are written solely via Next.js POST /api/leads using firebase-admin
+    match /leads/{leadId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Company reports & internal channel hub (Admin-only read & write)
+    match /company_links/{docId} {
+      allow read, write: if isAdmin();
+    }
+    // Knowledge base and internal links stay server-side only
+    match /ai_kb/{docId} {
+      allow read: if false;
+      allow write: if isAdmin();
+    }
+    match /doc_links/{docId} {
+      allow read: if false;
+      allow write: if isAdmin();
+    }
+    match /media_images/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Operational collections for Channel Hub, Publish Queue, AI Bridge & Omnichannel Inbox
+    // All assistant reads/writes go through authenticated Next.js Route Handlers (firebase-admin)
+    match /channel_hub_items/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /channel_permissions/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /channel_kpi_settings/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /publish_queue/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /ai_bridge_reviews/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /omnichannel_threads/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /omnichannel_metrics/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // 3. Verified Member Profiles
+    match /learners/{uid} {
+      allow read: if isAdmin() || (isVerifiedUser() && request.auth.uid == uid);
+      allow create, update: if isAdmin() || isValidLearnerSelfWrite(uid);
+      allow delete: if isAdmin();
+    }
+
+    // 4. Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
