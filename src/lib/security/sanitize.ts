@@ -1,4 +1,4 @@
-import DOMPurify from "isomorphic-dompurify";
+import sanitizeHtml from "sanitize-html";
 
 const DEFAULT_ALLOWED_TAGS = [
   "p",
@@ -134,39 +134,45 @@ export function sanitizeRichHtmlServer(dirtyHtml: string | undefined | null): st
   const raw = String(dirtyHtml || "").trim();
   if (!raw) return "";
 
-  const clean = DOMPurify.sanitize(raw, {
-    ALLOWED_TAGS: DEFAULT_ALLOWED_TAGS,
-    ALLOWED_ATTR: DEFAULT_ALLOWED_ATTR,
-    FORBID_ATTR: ["style"],
-    ALLOW_DATA_ATTR: false,
-    SANITIZE_NAMED_PROPS: true,
-    ALLOW_UNKNOWN_PROTOCOLS: false,
+  return sanitizeHtml(raw, {
+    allowedTags: DEFAULT_ALLOWED_TAGS,
+    allowedAttributes: {
+      a: ["href", "target", "rel"],
+      img: ["src", "alt", "width", "height"],
+      "*": ["id"],
+    },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowProtocolRelative: false,
+    disallowedTagsMode: "discard",
+    transformTags: {
+      a: (_tagName, attribs) => {
+        const href = attribs.href || "";
+        const nextAttribs: Record<string, string> = {};
+        nextAttribs.href = isSafeLinkHref(href) ? href.trim() : "#";
+        if (attribs.id) nextAttribs.id = attribs.id;
+        if (attribs.target === "_blank") {
+          nextAttribs.target = "_blank";
+          nextAttribs.rel = "noopener noreferrer";
+        }
+        return { tagName: "a", attribs: nextAttribs };
+      },
+      img: (_tagName, attribs) => {
+        const safeSrc = safeMediaUrl(attribs.src || "", "");
+        const nextAttribs: Record<string, string> = { src: safeSrc };
+        if (attribs.alt) nextAttribs.alt = attribs.alt;
+        if (attribs.width) nextAttribs.width = attribs.width;
+        if (attribs.height) nextAttribs.height = attribs.height;
+        if (attribs.id) nextAttribs.id = attribs.id;
+        return { tagName: "img", attribs: nextAttribs };
+      },
+    },
+    exclusiveFilter: (frame) => {
+      if (frame.tag === "img" && !frame.attribs.src) {
+        return true;
+      }
+      return false;
+    },
   });
-
-  // Enforce safe href/src schemes and noopener noreferrer on target="_blank"
-  return clean
-    .replace(/<a\b([^>]*)>/gi, (_full, attrs: string) => {
-      const hrefMatch = attrs.match(/\bhref\s*=\s*"([^"]*)"/i);
-      const href = hrefMatch ? hrefMatch[1] : "";
-      if (!isSafeLinkHref(href)) {
-        return `<a href="#">`;
-      }
-      const hasBlank = /\btarget\s*=\s*"_blank"/i.test(attrs);
-      let safeAttrs = attrs
-        .replace(/\brel\s*=\s*"[^"]*"/gi, "")
-        .trim();
-      if (hasBlank) {
-        safeAttrs += ' rel="noopener noreferrer"';
-      }
-      return `<a ${safeAttrs}>`;
-    })
-    .replace(/<img\b([^>]*)>/gi, (_full, attrs: string) => {
-      const srcMatch = attrs.match(/\bsrc\s*=\s*"([^"]*)"/i);
-      const src = srcMatch ? srcMatch[1] : "";
-      const safeSrc = safeMediaUrl(src, "");
-      if (!safeSrc) return "";
-      return `<img ${attrs.replace(/\bsrc\s*=\s*"[^"]*"/i, `src="${safeSrc}"`)}>`;
-    });
 }
 
 export function safeJsonLd(payload: unknown): string {
