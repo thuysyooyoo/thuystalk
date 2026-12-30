@@ -67,6 +67,7 @@ export function AdminDashboard({
   const router = useRouter();
   const isAdmin = userRole === "admin";
   const [activeTab, setActiveTab] = useState<TabKey>("hub");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [channelHub, setChannelHub] = useState(initialChannelHub);
   const [publishQueue, setPublishQueue] = useState(initialPublishQueue);
   const [inboxSummaries, setInboxSummaries] = useState(initialInboxSummaries);
@@ -157,6 +158,8 @@ export function AdminDashboard({
       : []),
   ];
 
+  const activeTabItem = tabs.find((t) => t.key === activeTab) || tabs[0];
+
   return (
     <div className="tt-admin-shell">
       <div className="container" style={{ display: "grid", gap: 18 }}>
@@ -212,91 +215,112 @@ export function AdminDashboard({
           </div>
         </div>
 
-        <div className="tt-admin-tabs" role="tablist">
-          {tabs.map((t) => (
+        <div className="tt-admin-layout">
+          <aside className="tt-admin-sidebar" aria-label="Menu quản trị">
+            <div className="tt-admin-sidebar-title">Danh mục quản trị</div>
             <button
-              key={t.key}
               type="button"
-              role="tab"
-              aria-selected={activeTab === t.key}
-              className={`tt-admin-tab${activeTab === t.key ? " active" : ""}`}
-              onClick={() => {
-                setActiveTab(t.key);
-                setNotice(null);
-              }}
+              className="tt-admin-sidebar-toggle"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((prev) => !prev)}
             >
-              <span>{t.label}</span>
-              {t.badge && <span className="tt-tab-badge-danger">{t.badge}</span>}
+              <span>{activeTabItem?.label}</span>
+              <span aria-hidden="true">{mobileNavOpen ? "▴" : "▾"}</span>
             </button>
-          ))}
+            <nav
+              className={`tt-admin-tabs${mobileNavOpen ? " open" : ""}`}
+              role="tablist"
+              aria-orientation="vertical"
+            >
+              {tabs.map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === t.key}
+                  className={`tt-admin-tab${activeTab === t.key ? " active" : ""}`}
+                  onClick={() => {
+                    setActiveTab(t.key);
+                    setNotice(null);
+                    setMobileNavOpen(false);
+                  }}
+                >
+                  <span className="tt-admin-tab-label">{t.label}</span>
+                  {t.badge && <span className="tt-tab-badge-danger">{t.badge}</span>}
+                </button>
+              ))}
+            </nav>
+          </aside>
+
+          <div className="tt-admin-main">
+            {notice && <div className={`tt-inline-alert ${notice.kind}`}>{notice.text}</div>}
+
+            {activeTab === "hub" && (
+              <AdminChannelHubTab
+                userRole={userRole}
+                hubState={channelHub}
+                publishQueue={publishQueue}
+                onRefresh={refreshOverview}
+                onNotice={handleNotice}
+              />
+            )}
+            {activeTab === "inbox" && (
+              <AdminOmnichannelTab
+                userRole={userRole}
+                summaries={inboxSummaries}
+                threads={inboxThreads}
+                onRefresh={refreshOverview}
+                onNotice={handleNotice}
+              />
+            )}
+            {activeTab === "homepage" && isAdmin && homepageConfig && (
+              <AdminHomepageTab
+                initialConfig={homepageConfig}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+            {activeTab === "articles" && (
+              <AdminArticlesTab
+                userRole={userRole}
+                articles={articles}
+                videos={videos}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+            {activeTab === "videos" && (
+              <AdminVideosTab
+                userRole={userRole}
+                videos={videos}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+            {activeTab === "courses" && isAdmin && (
+              <AdminCoursesTab
+                courses={courses}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+            {activeTab === "leads" && (
+              <AdminLeadsTab
+                userRole={userRole}
+                leads={leads}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+            {activeTab === "company" && isAdmin && (
+              <AdminCompanyHubTab
+                links={companyLinks}
+                onRefresh={refreshOverview}
+                onNotice={(kind, text) => setNotice({ kind, text })}
+              />
+            )}
+          </div>
         </div>
-
-        {notice && <div className={`tt-inline-alert ${notice.kind}`}>{notice.text}</div>}
-
-        {activeTab === "hub" && (
-          <AdminChannelHubTab
-            userRole={userRole}
-            hubState={channelHub}
-            publishQueue={publishQueue}
-            onRefresh={refreshOverview}
-            onNotice={handleNotice}
-          />
-        )}
-        {activeTab === "inbox" && (
-          <AdminOmnichannelTab
-            userRole={userRole}
-            summaries={inboxSummaries}
-            threads={inboxThreads}
-            onRefresh={refreshOverview}
-            onNotice={handleNotice}
-          />
-        )}
-        {activeTab === "homepage" && isAdmin && homepageConfig && (
-          <AdminHomepageTab
-            initialConfig={homepageConfig}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
-        {activeTab === "articles" && (
-          <AdminArticlesTab
-            userRole={userRole}
-            articles={articles}
-            videos={videos}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
-        {activeTab === "videos" && (
-          <AdminVideosTab
-            userRole={userRole}
-            videos={videos}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
-        {activeTab === "courses" && isAdmin && (
-          <AdminCoursesTab
-            courses={courses}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
-        {activeTab === "leads" && (
-          <AdminLeadsTab
-            userRole={userRole}
-            leads={leads}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
-        {activeTab === "company" && isAdmin && (
-          <AdminCompanyHubTab
-            links={companyLinks}
-            onRefresh={refreshOverview}
-            onNotice={(kind, text) => setNotice({ kind, text })}
-          />
-        )}
       </div>
     </div>
   );
